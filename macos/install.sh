@@ -12,7 +12,15 @@ plist="$HOME/Library/LaunchAgents/$label.plist"
 
 mkdir -p "$dir" "$HOME/Library/LaunchAgents"
 clang -fobjc-arc -framework Foundation -framework IOKit -framework CoreDisplay \
-  -framework ApplicationServices "$here/evnia-kvm.m" -o "$dir/evnia-kvm"
+  -framework ApplicationServices "$here/evnia-kvm.m" -o "$dir/evnia-kvm-do"
+
+# macOS ties the Accessibility permission to the exact file, so keep an existing listener.
+# Use FORCE=1 ./install.sh to replace it, and grant the permission again afterwards.
+if [ ! -e "$dir/evnia-kvm" ] || [ -n "${FORCE:-}" ]; then
+  rm -f "$dir/evnia-kvm"
+  cp "$dir/evnia-kvm-do" "$dir/evnia-kvm"
+  codesign --force -s - --identifier evnia-kvm "$dir/evnia-kvm"
+fi
 
 cat > "$plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -31,4 +39,4 @@ PLIST
 
 launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$plist"
-echo "Installed. Allow evnia-kvm under System Settings > Privacy & Security > Accessibility."
+echo "Installed. If this is the first time, add $dir/evnia-kvm under System Settings > Privacy & Security > Accessibility."

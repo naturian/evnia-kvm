@@ -1,36 +1,51 @@
 using System;
 
-// ATEN-style sequence: Scroll Lock, Scroll Lock, Enter. Keeps no key history.
+public enum HotkeyAction { None, Switch, UsbOnly, Split }
+
+// ATEN-style sequences: Scroll Lock, Scroll Lock, then Enter, or K / P followed by Enter.
+// Keeps no key history.
 public sealed class HotkeySequence
 {
-    public const int Scroll = 0x91, Enter = 0x0D;
-    const int DoubleTapMs = 600, EnterMs = 2000;
-    int taps; long last; bool scrollDown, swallowUp;
-    public bool Fired { get; private set; }
-    public bool Armed { get { return taps == 2; } }
+    public const int Scroll = 0x91, Enter = 0x0D, UsbOnlyKey = 0x4B, SplitKey = 0x50; // K, P
+    const int DoubleTapMs = 600, NextKeyMs = 2000;
+    int taps, letter, swallowLetterUp; long last; bool scrollDown, swallowEnterUp;
+    public HotkeyAction Fired { get; private set; }
 
     // Returns true when the key event must be hidden from other programs.
     public bool Key(int vk, bool down, long ms)
     {
-        Fired = false;
+        Fired = HotkeyAction.None;
         if (!down)
         {
             if (vk == Scroll) scrollDown = false;
-            if (vk == Enter && swallowUp) { swallowUp = false; return true; }
+            if (vk == Enter && swallowEnterUp) { swallowEnterUp = false; return true; }
+            if (vk == swallowLetterUp && vk != 0) { swallowLetterUp = 0; return true; }
             return false;
         }
-        if (vk == Enter && swallowUp) return true; // auto-repeat of the consumed Enter
+        // Auto-repeat of a consumed key
+        if (vk == Enter && swallowEnterUp) return true;
+        if (vk == swallowLetterUp && vk != 0) return true;
         if (vk == Scroll)
         {
             if (scrollDown) return false; // auto-repeat
             scrollDown = true;
             taps = taps == 1 && ms - last <= DoubleTapMs ? 2 : 1;
-            last = ms;
+            letter = 0; last = ms;
             return false;
         }
-        bool hit = vk == Enter && taps == 2 && ms - last <= EnterMs;
-        taps = 0;
-        if (hit) { Fired = true; swallowUp = true; }
+        bool inTime = taps == 2 && ms - last <= NextKeyMs;
+        if (inTime && letter == 0 && (vk == UsbOnlyKey || vk == SplitKey))
+        {
+            letter = swallowLetterUp = vk; last = ms;
+            return true;
+        }
+        bool hit = inTime && vk == Enter;
+        if (hit)
+        {
+            Fired = letter == UsbOnlyKey ? HotkeyAction.UsbOnly : letter == SplitKey ? HotkeyAction.Split : HotkeyAction.Switch;
+            swallowEnterUp = true;
+        }
+        taps = 0; letter = 0;
         return hit;
     }
 }

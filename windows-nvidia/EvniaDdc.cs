@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 
 // DDC/CI access to the Philips Evnia 49M2C8900 (EDID id PHLC310) through NVAPI I2C.
@@ -43,6 +44,7 @@ public sealed class EvniaDdc
         Check(Fn<DInit>(0x0150E828)(), "Initialize");
         var gpus = new IntPtr[64]; int n;
         Check(Fn<DGpus>(0xE5AC921F)(gpus, out n), "EnumPhysicalGPUs");
+        var otherPhilips = new List<EvniaDdc>();
         var getIds = Fn<DIds>(0x0078DBA2); var getEdid = Fn<DEdid>(0x37D32E69);
         for (int g = 0; g < n; g++)
         {
@@ -61,14 +63,50 @@ public sealed class EvniaDdc
                     for (int k = 0; k < 272; k += 4) Marshal.WriteInt32(e, k, 0);
                     Marshal.WriteInt32(e, 0, 272 | 3 << 16);
                     if (getEdid(gpus[g], id, e) != 0) continue;
-                    if (Marshal.ReadByte(e, 12) == 0x41 && Marshal.ReadByte(e, 13) == 0x0C &&
-                        Marshal.ReadByte(e, 14) == 0x10 && Marshal.ReadByte(e, 15) == 0xC3)
-                        return new EvniaDdc(gpus[g], id);
+                    if (Marshal.ReadByte(e, 12) != 0x41 || Marshal.ReadByte(e, 13) != 0x0C) continue; // not Philips
+                    var m = new EvniaDdc(gpus[g], id);
+                    if (Marshal.ReadByte(e, 14) == 0x10 && Marshal.ReadByte(e, 15) == 0xC3) return m;
+                    otherPhilips.Add(m);
                 }
             }
             finally { Marshal.FreeHGlobal(ids); Marshal.FreeHGlobal(e); }
         }
+        // The monitor may present another EDID product code in PBP, so ask it for its model.
+        foreach (var m in otherPhilips) if (m.IsSupportedModel()) return m;
         throw new InvalidOperationException("Evnia 49M2C8900 not found on the NVIDIA GPU");
+    }
+
+    // Reads the start of the capability string, which contains the model.
+    public bool IsSupportedModel()
+    {
+        string text = "";
+        while (text.Length < 200)
+        {
+            string part = null;
+            for (int attempt = 0; attempt < 4 && part == null; attempt++)
+            {
+                if (Transfer(write, 0x6E, true, Frame(0xF3, 0, (byte)text.Length)) != 0) return false;
+                Thread.Sleep(80);
+                var r = new byte[38];
+                if (Transfer(read, 0x6F, false, r) == 0) part = CapabilityPart(r, text.Length);
+                Thread.Sleep(80);
+            }
+            if (string.IsNullOrEmpty(part)) return false;
+            text += part;
+            int start = text.IndexOf("model("), end = start < 0 ? -1 : text.IndexOf(')', start);
+            if (end > 0) return text.Substring(start, end - start) == "model(49M2C8900";
+        }
+        return false;
+    }
+
+    static string CapabilityPart(byte[] r, int offset)
+    {
+        int length = r[1] & 0x7F;
+        if (r[0] != 0x6E || (r[1] & 0x80) == 0 || length < 3 || length + 3 > r.Length) return null;
+        if (r[2] != 0xE3 || (r[3] << 8 | r[4]) != offset) return null;
+        byte ck = 0x50;
+        for (int i = 0; i < length + 3; i++) ck ^= r[i];
+        return ck == 0 ? Encoding.ASCII.GetString(r, 5, length - 3) : null;
     }
 
     int Transfer(DI2c fn, byte address, bool withRegister, byte[] data)
@@ -120,10 +158,13 @@ public sealed class EvniaDdc
         throw new InvalidOperationException("Bad DDC reply: " + last);
     }
 
-    public void Set(byte value, params byte[] code)
+    // The current value as 16 bits. Input and PBP mode use both bytes.
+    public int Value(params byte[] code) { var r = Get(code); return r[8] << 8 | r[9]; }
+
+    public void Set(int value, params byte[] code)
     {
         var p = new byte[code.Length + 3]; p[0] = 3; code.CopyTo(p, 1);
-        p[p.Length - 2] = 0; p[p.Length - 1] = value;
+        p[p.Length - 2] = (byte)(value >> 8); p[p.Length - 1] = (byte)value;
         Send(Frame(p));
     }
 }

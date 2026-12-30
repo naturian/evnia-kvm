@@ -1,8 +1,14 @@
 # evnia-kvm
 
-Switch the built-in KVM of the Philips Evnia 49M2C8900 from the keyboard, USB first, then the picture.
+Control the built-in KVM and the split screen (PBP) of the Philips Evnia 49M2C8900 from the keyboard.
 
-**Press Scroll Lock, Scroll Lock, Enter**, as on ATEN KVM switches.
+Press **Scroll Lock twice**, as on ATEN KVM switches, and then:
+
+| Keys | Action |
+|---|---|
+| **Enter** | Switch to the other computer: USB first, then the picture. While the screen is split, only USB. |
+| **K**, **Enter** | Switch only USB (keyboard, mouse and everything else on the monitor's hub) |
+| **P**, **Enter** | Split the screen, or show one picture again. The computer that has the keyboard stays on the screen. |
 
 Unofficial project, not affiliated with Philips, TPV or MMD.
 
@@ -18,12 +24,11 @@ If the KVM is set to a fixed port, the sleeping computer does wake up. This tool
 |---|---|---|
 | Windows, NVIDIA graphics | `windows-nvidia` | Tested with DisplayPort and "USB Up" |
 | Mac, Apple Silicon | `macos` | Tested on an M1 Pro over USB-C |
-| Windows, AMD graphics | `windows-amd` | **Not yet tested on AMD hardware** |
-| Windows, Intel graphics | – | Not supported |
+| Windows, AMD or Intel graphics | – | Not supported |
 
-- Only the 49M2C8900 with firmware V1.05 was tested. Other models are not recognised or not tested.
-- HDMI 1 and HDMI 2 use the standard input codes, but have not been tested.
-- The monitor has two USB paths: "USB C" for the USB-C input and "USB Up" for HDMI 1, HDMI 2 and DisplayPort. The tool switches between these two.
+- Only the 49M2C8900 with firmware V1.05 was tested. Other models are not supported.
+- HDMI 1 and HDMI 2 have options, but have not been tested.
+- The monitor has two USB paths: "USB C" for the USB-C input and "USB Up" for HDMI 1, HDMI 2 and DisplayPort. The tool switches between these two. In split screen, the computer on "USB Up" is the main picture and the one on USB-C the second.
 
 Set up each computer from which you want to switch away.
 
@@ -38,25 +43,11 @@ No download of a compiler is needed, Windows includes one.
    .\EvniaKvm.exe --status
    ```
 
-3. Start `EvniaKvm.exe`. It runs in the background without a window. The key sequence toggles between "USB C" and "USB Up".
+3. Start `EvniaKvm.exe`. It runs in the background without a window. The keys toggle between "USB C" and "USB Up".
 
-If the computer on "USB Up" uses HDMI, add `--hdmi1` or `--hdmi2`. `--toggle` switches once without the key sequence, `--dry-run --toggle` only logs what would be sent.
+If the computer on "USB Up" uses HDMI, add `--hdmi1` or `--hdmi2`. `--toggle`, `--usb` and `--split` do one action without the keys. With `--dry-run` in front, they only log what would be sent.
 
 To start it at login, press Win+R, open `shell:startup` and put a shortcut to `EvniaKvm.exe` there.
-
-## Windows with AMD graphics
-
-A single PowerShell 5.1 script, no executable and no administrator rights needed.
-
-```powershell
-.\Switch-Evnia.ps1                        # show the current state, changes nothing
-.\Switch-Evnia.ps1 -To UsbUp              # switch once
-.\Switch-Evnia.ps1 -Listen -To UsbUp      # wait for the key sequence
-```
-
-Use `-To UsbC` for the other direction, and `-UsbUpInput Hdmi1` or `Hdmi2` if the computer on "USB Up" uses HDMI. With `-Listen` the window has to stay open.
-
-Please report whether it works for you, together with the output of the first command.
 
 ## Mac with Apple Silicon
 
@@ -67,11 +58,19 @@ cd macos
 ./install.sh          # or: ./install.sh hdmi1 / hdmi2
 ```
 
-This builds the tool, installs it to `~/Applications/evnia-kvm` and starts it at login. Then allow `evnia-kvm` under **System Settings > Privacy & Security > Accessibility**. After a rebuild macOS may ask for this permission again.
+This builds the tool, installs it to `~/Applications/evnia-kvm` and starts it at login. Then add `evnia-kvm` under **System Settings > Privacy & Security > Accessibility** and turn it on. If the keys do not work afterwards, restart it once:
+
+```bash
+launchctl kickstart -k gui/$(id -u)/io.github.naturian.evnia-kvm
+```
+
+There are two files. `evnia-kvm` only listens for the keys and needs the permission. `evnia-kvm-do` talks to the monitor. To update, run `./install.sh` again: it replaces only `evnia-kvm-do`, so the permission stays valid. `FORCE=1 ./install.sh` replaces both; remove the old entry from the Accessibility list then and add the new file.
 
 On a Mac, Scroll Lock arrives as F14, which may be assigned to "Decrease display brightness". If so, turn that shortcut off under **System Settings > Keyboard > Keyboard Shortcuts > Display**.
 
-Manual use: `evnia-kvm status`, `evnia-kvm usbup`, `evnia-kvm usbc`.
+On the Mac, Enter always switches to the computer on "USB Up".
+
+Manual use: `evnia-kvm-do status`, `usbup`, `usbc`, `usb` or `split`. Add `--dry-run` at the end to only print what would be sent.
 
 To uninstall:
 
@@ -85,15 +84,21 @@ rm -r ~/Applications/evnia-kvm
 
 - **Keyboard access:** To recognise the sequence, the tool sees all key presses. It only compares them with the sequence and never stores, logs or sends them. Security software may still flag this. On a work computer, ask your IT department first.
 - **"Auto" is off afterwards:** The KVM stays on the port that was set last. You can choose "Auto" again in the monitor menu under Setup > USB Setting > KVM.
-- **Give USB time:** After a switch it can take more than 10 seconds until all devices are back. Do not switch back and forth quickly. In our tests this left Windows with "Unknown USB Device (Device Descriptor Request Failed)", Code 43, until the PC was restarted.
-- **Devices missing after a switch:** Set the KVM to "USB C" and back to "USB Up" in the monitor menu. If that does not help, restart the PC.
+- **Do not switch back from a sleeping computer:** In our tests, the PC did not recognise the monitor's USB hub when it came back from a Mac that was asleep ("Unknown USB Device", Code 43). When the Mac was awake, it always worked. To recover, wake the Mac, switch to it and back again. If that does not help, restart the PC.
+- **Closed MacBooks fall asleep** as soon as they lose the picture, for example when you leave the split screen. On AC power, running `caffeinate -s` on the Mac kept it awake in our tests.
+- **Close Evnia Precision Center:** It talks to the monitor on the same channel, and the replies get mixed. The tool then sends nothing rather than something wrong.
+- **Split screen:** Each half is 2560 x 1440. Windows may move your windows when the resolution changes. If a half stays black, turn the split screen off and on again.
 
 ## DDC/CI commands
 
 | Setting | Code | Values |
 |---|---|---|
 | KVM (manufacturer-specific) | `E2 A0 15` | `00` Auto, `01` USB C, `02` USB Up |
-| Video input (VCP `60`) | `60` | `0F` DisplayPort, `11` HDMI 1, `12` HDMI 2, `15` USB-C |
+| Video input, low byte | `60` | `0F` DisplayPort, `11` HDMI 1, `12` HDMI 2, `15` USB-C |
+| Second picture, high byte | `60` | `2F` DisplayPort, `21` HDMI 1, `22` HDMI 2, `35` USB-C |
+| Second picture mode | `A5` | `0000` off, `0100` PIP, `0200` PBP |
+| Size and position (PIP) | `EC` | `0101` is sent with every change of the mode |
+| Apply | `A4` | `FFFF` |
 
 The KVM code is three bytes long, so tools that only support one-byte VCP codes cannot send it. This includes the standard Windows function `SetVCPFeature`. Messages to address `0x37`, with the checksum over the whole message including `6E 51`:
 
@@ -102,9 +107,14 @@ Read KVM           6E 51 84 01 E2 A0 15 ED
 Set KVM to USB Up  6E 51 86 03 E2 A0 15 00 02 EF
 ```
 
-## Related project
+To split the screen, send `A5`, `EC`, `60` and `A4` in this order, with at least 100 ms between them. While the monitor rearranges the screen, it can miss the new input, so read it back and send it again if needed. After a KVM change, wait about 600 ms before the next command.
 
-[marclloydjolly/evnia-mac](https://github.com/marclloydjolly/evnia-mac) is another KVM switcher for Apple Silicon Macs and helped to confirm the input codes.
+All manufacturer codes answer as `E2`, so a reply does not show which one it belongs to. Check the maximum value and read twice.
+
+## Related projects
+
+- [manuel-alvarez-alvarez/mando](https://github.com/manuel-alvarez-alvarez/mando) controls all settings of the same monitor from a web page or the command line, on macOS and Linux. The PBP commands, their order and the pause after a KVM change come from its documentation.
+- [marclloydjolly/evnia-mac](https://github.com/marclloydjolly/evnia-mac) switches the video input from the Mac menu bar and helped to confirm the input codes.
 
 ## License
 

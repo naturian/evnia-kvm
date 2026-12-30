@@ -4,12 +4,19 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
-// Scroll Lock, Scroll Lock, Enter: switch the Evnia's USB (KVM) first, then the picture. Never touches firmware.
+// Never touches firmware. After pressing Scroll Lock twice:
+//   Enter     switch USB (KVM) first, then the picture; while the screen is split, only USB
+//   K, Enter  switch only USB
+//   P, Enter  split the screen (PBP) or show one picture again
 static class Program
 {
     static readonly byte[] Kvm = { 0xE2, 0xA0, 0x15 }, Input = { 0x60 };
-    const byte KvmUsbC = 1, KvmUsbUp = 2, InputUsbC = 0x15;
-    static byte usbUpInput = 0x0F; // DisplayPort; HDMI 1 = 11, HDMI 2 = 12
+    // Order, values and pauses for PBP follow Philips' own program, as documented by the project "mando".
+    static readonly byte[] Mode = { 0xA5 }, SizePlace = { 0xEC }, Apply = { 0xA4 };
+    const int KvmUsbC = 1, KvmUsbUp = 2, InputUsbC = 0x15;
+    const int ModeOff = 0, ModePbp = 0x200, FirstSizePlace = 0x0101, ApplyValue = 0xFFFF;
+    const int StepMs = 150, AfterKvmMs = 600; // the monitor ignores commands shortly after a KVM change
+    static int usbUpInput = 0x0F; // DisplayPort; HDMI 1 = 11, HDMI 2 = 12
 
     delegate IntPtr HookProc(int code, IntPtr msg, IntPtr data);
     [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookExW(int id, HookProc proc, IntPtr module, uint thread);
@@ -17,7 +24,7 @@ static class Program
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
 
     static bool dry, resent;
-    static byte wantInput;
+    static int wantMode, wantKvm, wantInput; // the wanted value of Input; only its low byte counts with one picture
     static DateTime traceUntil;
     static readonly string LogFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "evnia-kvm.log");
 
@@ -32,57 +39,124 @@ static class Program
         catch (UnauthorizedAccessException) { }
     }
 
-    static void Write(EvniaDdc m, byte value, byte[] code, string what)
+    static void Write(EvniaDdc m, int value, byte[] code, string what)
     {
         Log(what + " = " + value.ToString("X2"));
-        if (!dry) { m.Set(value, code); Thread.Sleep(150); }
+        if (!dry) { m.Set(value, code); Thread.Sleep(StepMs); }
     }
 
-    static void SetKvm(EvniaDdc m, byte value)
+    // Another program on the same channel (such as Evnia Precision Center) can mix its replies into ours,
+    // and all manufacturer codes answer as "E2". So accept only a plausible value that is read twice in a row.
+    static int ReadKvm(EvniaDdc m)
     {
-        for (int i = 0; i < 3; i++)
+        int last = -1;
+        for (int i = 0; i < 12; i++)
+        {
+            int value = -1;
+            try
+            {
+                var reply = m.Get(Kvm);
+                int max = reply[6] << 8 | reply[7], current = reply[8] << 8 | reply[9];
+                if (max == KvmUsbUp && current <= KvmUsbUp) value = current;
+            }
+            catch (InvalidOperationException) { }
+            if (value >= 0 && value == last) return value;
+            last = value;
+            Thread.Sleep(120);
+        }
+        throw new InvalidOperationException("KVM value could not be read reliably. Is Evnia Precision Center running?");
+    }
+
+    static void SetKvm(EvniaDdc m, int value)
+    {
+        for (int i = 0; i < 2; i++)
         {
             Write(m, value, Kvm, "KVM");
-            if (dry || m.Get(Kvm)[9] == value) return;
+            if (dry) return;
+            Thread.Sleep(AfterKvmMs);
+            if (ReadKvm(m) == value) return;
         }
         throw new InvalidOperationException("KVM did not accept the value; picture left unchanged");
     }
 
-    static void Toggle()
+    // The same input has another number when it is the second picture.
+    static int AsSecond(int input) { return input == 0x11 || input == 0x12 ? input + 0x10 : input + 0x20; }
+
+    static void WriteLayout(EvniaDdc m, int mode, int input)
+    {
+        Write(m, mode, Mode, "Mode");
+        Write(m, FirstSizePlace, SizePlace, "Size and place");
+        Write(m, input, Input, "Input");
+        Write(m, ApplyValue, Apply, "Apply");
+    }
+
+    static void Expect(int mode, int input, int kvm)
+    {
+        wantMode = mode; wantInput = input; wantKvm = kvm;
+        resent = false; traceUntil = DateTime.UtcNow.AddSeconds(30);
+    }
+
+    static void Run(HotkeyAction action)
     {
         try
         {
             var m = EvniaDdc.Open();
-            byte kvm = m.Get(Kvm)[9];
+            int kvm = ReadKvm(m), mode = m.Value(Mode);
+            Log("Hotkey " + action + ", KVM=" + kvm + ", mode=" + mode.ToString("X3"));
+            traceUntil = DateTime.MinValue;
+            if (action == HotkeyAction.Split)
+            {
+                if (mode == ModeOff)
+                {
+                    // Main picture: the computer on "USB Up", second picture: USB-C. USB stays where it is.
+                    int both = usbUpInput | AsSecond(InputUsbC) << 8;
+                    WriteLayout(m, ModePbp, both);
+                    Expect(ModePbp, both, kvm);
+                }
+                else
+                {
+                    // Keep the computer that has keyboard and mouse.
+                    int one = kvm == KvmUsbC ? InputUsbC | AsSecond(usbUpInput) << 8 : usbUpInput | AsSecond(InputUsbC) << 8;
+                    WriteLayout(m, ModeOff, one);
+                    Expect(ModeOff, one, kvm);
+                }
+                return;
+            }
             // Each computer may read its own input as active, so only the KVM value tells the direction.
             bool toUsbC = kvm != KvmUsbC;
-            Log("Hotkey, KVM=" + kvm + ", target=" + (toUsbC ? "USB C" : "USB Up"));
             SetKvm(m, toUsbC ? KvmUsbC : KvmUsbUp);
-            wantInput = toUsbC ? InputUsbC : usbUpInput;
-            Write(m, wantInput, Input, "Input");
-            resent = false; traceUntil = DateTime.UtcNow.AddSeconds(30);
+            if (action == HotkeyAction.UsbOnly || mode != ModeOff) return;
+            int input = toUsbC ? InputUsbC : usbUpInput;
+            Write(m, input, Input, "Input");
+            Expect(ModeOff, input, toUsbC ? KvmUsbC : KvmUsbUp);
         }
         catch (Exception e) { Log("Error: " + e.Message); System.Media.SystemSounds.Hand.Play(); }
     }
 
-    // For 30 s after a hotkey: log the real monitor state and resend the input once if it did not change.
+    // After a change of the picture: check that it arrived, and send it once more if not.
+    // Stops for good once it was right, or when USB was switched meanwhile: then the user has moved on.
     static void Trace()
     {
         if (dry || DateTime.UtcNow > traceUntil) return;
         try
         {
             var m = EvniaDdc.Open();
-            byte input = m.Get(Input)[9], kvm = m.Get(Kvm)[9];
-            Log("After switch: input=" + input.ToString("X2") + " KVM=" + kvm);
-            byte wantKvm = wantInput == InputUsbC ? KvmUsbC : KvmUsbUp;
-            if (kvm != wantKvm) { traceUntil = DateTime.MinValue; return; } // changed elsewhere meanwhile
-            if (input != wantInput && !resent) { resent = true; Write(m, wantInput, Input, "Input again"); }
+            int kvm = ReadKvm(m), input = m.Value(Input), mode = m.Value(Mode);
+            Log("After change: input=" + input.ToString("X4") + " mode=" + mode.ToString("X3") + " KVM=" + kvm);
+            if (kvm != wantKvm) { traceUntil = DateTime.MinValue; return; }
+            bool inputOk = wantMode == ModeOff ? (input & 0xFF) == (wantInput & 0xFF) : input == wantInput;
+            if ((inputOk && mode == wantMode) || resent) { traceUntil = DateTime.MinValue; return; }
+            resent = true;
+            Log("Not as wanted, sending once more");
+            if (mode != wantMode || wantMode != ModeOff) WriteLayout(m, wantMode, wantInput);
+            else Write(m, wantInput, Input, "Input");
         }
-        catch (Exception e) { Log("After switch: " + e.Message); }
+        catch (Exception e) { Log("After change: " + e.Message); }
     }
 
     static readonly HotkeySequence sequence = new HotkeySequence();
     static readonly AutoResetEvent pressed = new AutoResetEvent(false);
+    static volatile HotkeyAction requested;
     static readonly HookProc hook = OnKey; // keep alive for the native side
 
     // Must return fast: all DDC work happens on the worker thread. Keys are never stored or logged.
@@ -92,7 +166,7 @@ static class Program
         {
             int m = (int)msg, vk = Marshal.ReadInt32(data);
             bool hide = sequence.Key(vk, m == 0x0100 || m == 0x0104, Environment.TickCount & 0x7FFFFFFF);
-            if (sequence.Fired) pressed.Set();
+            if (sequence.Fired != HotkeyAction.None) { requested = sequence.Fired; pressed.Set(); }
             if (hide) return (IntPtr)1;
         }
         return CallNextHookEx(IntPtr.Zero, code, msg, data);
@@ -102,7 +176,7 @@ static class Program
     {
         while (true)
         {
-            try { if (pressed.WaitOne(2000)) Toggle(); else Trace(); }
+            try { if (pressed.WaitOne(2000)) Run(requested); else Trace(); }
             catch (Exception e) { Log("Worker: " + e.Message); }
         }
     }
@@ -118,12 +192,14 @@ static class Program
             try
             {
                 var m = EvniaDdc.Open();
-                Log("Status: KVM=" + m.Get(Kvm)[9] + " input=" + m.Get(Input)[9].ToString("X2"));
+                Log("Status: KVM=" + ReadKvm(m) + " input=" + m.Value(Input).ToString("X4") + " mode=" + m.Value(Mode).ToString("X3"));
                 return 0;
             }
             catch (Exception e) { Log("Status error: " + e.Message); return 1; }
         }
-        if (Array.IndexOf(args, "--toggle") >= 0) { Toggle(); return 0; }
+        if (Array.IndexOf(args, "--toggle") >= 0) { Run(HotkeyAction.Switch); return 0; }
+        if (Array.IndexOf(args, "--usb") >= 0) { Run(HotkeyAction.UsbOnly); return 0; }
+        if (Array.IndexOf(args, "--split") >= 0) { Run(HotkeyAction.Split); return 0; }
         bool first;
         using (new Mutex(true, "EvniaKvmHotkey", out first))
         {
@@ -131,7 +207,7 @@ static class Program
             if (SetWindowsHookExW(13, hook, GetModuleHandleW(null), 0) == IntPtr.Zero)
             { Log("Keyboard hook failed: " + Marshal.GetLastWin32Error()); return 3; }
             var t = new Thread(Work); t.IsBackground = true; t.Start();
-            Log("Started, waiting for Scroll Lock, Scroll Lock, Enter");
+            Log("Started, waiting for Scroll Lock, Scroll Lock, then Enter, K Enter or P Enter");
             Application.Run();
         }
         return 0;
