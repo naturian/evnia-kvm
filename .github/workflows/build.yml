@@ -1,0 +1,24 @@
+name: Build
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: windows-nvidia\build.cmd
+        shell: cmd
+      - run: tests\logic.ps1
+        shell: powershell
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash -n macos/install.sh
+      - run: >
+          clang -Wall -Werror -fobjc-arc -framework Foundation -framework IOKit -framework CoreDisplay
+          -framework ApplicationServices macos/evnia-kvm.m -o /tmp/evnia-kvm
