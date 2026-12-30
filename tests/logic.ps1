@@ -9,7 +9,7 @@ function Confirm-Result($name, $actual, $expected) {
 }
 
 # Keys: S = Scroll Lock, E = Enter, "u" = released, then the time in ms. Result: action, then the hidden keys.
-$codes = @{ S = 0x91; E = 0x0D; K = 0x4B; P = 0x50; A = 0x41 }
+$codes = @{ S = 0x91; E = 0x0D; K = 0x4B; U = 0x55; P = 0x50; A = 0x41 }
 function Test-Keys($name, $keys, $expected) {
     $sequence = New-Object HotkeySequence; $fired = @(); $hidden = ''
     foreach ($entry in $keys -split ' ') {
@@ -22,7 +22,8 @@ function Test-Keys($name, $keys, $expected) {
 $twice = 'S@0 Su@50 S@200 Su@250'
 Test-Keys 'Enter switches' "$twice E@600 Eu@650" 'Switch EEu'
 Test-Keys 'P splits' "$twice P@500 Pu@550 E@800 Eu@850" 'Split PPuEEu'
-Test-Keys 'K moves only USB' "$twice K@500 Ku@550 E@800 Eu@850" 'UsbOnly KKuEEu'
+Test-Keys 'K moves mouse and keyboard' "$twice K@500 Ku@550 E@800 Eu@850" 'Input KKuEEu'
+Test-Keys 'U moves USB' "$twice U@500 Uu@550 E@800 Eu@850" 'UsbOnly UUuEEu'
 Test-Keys 'P held down' "$twice P@500 P@530 E@800 Eu@850 Pu@900" 'Split PPEEuPu'
 Test-Keys 'other key in between' "$twice A@300 Au@350 E@600 Eu@650" ' '
 Test-Keys 'P too late' "$twice P@2500 Pu@2550 E@2700 Eu@2750" ' '

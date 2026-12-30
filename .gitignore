@@ -1,3 +1,4 @@
 *.exe
 *.log
 /macos/evnia-kvm
+*.key

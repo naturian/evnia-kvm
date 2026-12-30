@@ -6,7 +6,8 @@ using System.Windows.Forms;
 
 // Never touches firmware. After pressing Scroll Lock twice:
 //   Enter     switch USB (KVM) first, then the picture; while the screen is split, only USB
-//   K, Enter  switch only USB
+//   U, Enter  switch only USB, with everything on the monitor's hub
+//   K, Enter  switch only mouse and keyboard: over the network if that is set up and the screen is split, else like U
 //   P, Enter  split the screen (PBP) or show one picture again
 static class Program
 {
@@ -23,8 +24,10 @@ static class Program
     [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr msg, IntPtr data);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
 
+    static readonly string KeyFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "evnia-mouse.key");
     static bool dry, resent;
     static Peer peer;
+    static Glide glide;
     static int wantMode, wantKvm, wantInput; // the wanted value of Input; only its low byte counts with one picture
     static DateTime traceUntil;
     static readonly string LogFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "evnia-kvm.log");
@@ -105,6 +108,7 @@ static class Program
             int kvm = ReadKvm(m), mode = m.Value(Mode);
             Log("Hotkey " + action + ", KVM=" + kvm + ", mode=" + mode.ToString("X3"));
             traceUntil = DateTime.MinValue;
+            if (glide != null) glide.SetSplit(false); // until the next look at the display
             if (action == HotkeyAction.Split)
             {
                 if (mode == ModeOff)
@@ -123,7 +127,9 @@ static class Program
                 }
                 else
                 {
-                    // Keep the computer that has keyboard and mouse.
+                    // Keep the computer that has keyboard and mouse. If they are only visiting the Mac over the network,
+                    // move them there for real, because this works only in split screen.
+                    if (requestedOnMac && kvm != KvmUsbC) { SetKvm(m, KvmUsbC); kvm = KvmUsbC; }
                     int one = kvm == KvmUsbC ? InputUsbC | AsSecond(usbUpInput) << 8 : usbUpInput | AsSecond(InputUsbC) << 8;
                     WriteLayout(m, ModeOff, one);
                     Expect(ModeOff, one, kvm);
@@ -173,15 +179,19 @@ static class Program
     [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint state);
     static bool keepingAwake;
 
+    // In split screen the monitor offers only 2560 x 1440. This check needs no monitor access.
+    static bool IsSplit()
+    {
+        var mode = new DisplayMode(); mode.Size = (ushort)Marshal.SizeOf(typeof(DisplayMode));
+        return EnumDisplaySettingsW(null, -1, ref mode) && mode.Width == 2560 && mode.Height == 1440;
+    }
+
     // Windows turns the display off without input. In split screen that makes this half black while somebody works on the
     // other one. So keep it on as long as the screen is split and USB is away. Must always run on the same thread.
     static void KeepHalfVisible()
     {
         const uint continuous = 0x80000000, displayRequired = 2;
-        var mode = new DisplayMode(); mode.Size = (ushort)Marshal.SizeOf(typeof(DisplayMode));
-        // In split screen the monitor offers only 2560 x 1440. This check needs no monitor access.
-        bool split = EnumDisplaySettingsW(null, -1, ref mode) && mode.Width == 2560 && mode.Height == 1440;
-        bool wanted = split && !UsbHere();
+        bool wanted = IsSplit() && (!UsbHere() || (glide != null && glide.Remote));
         if (wanted == keepingAwake) return;
         keepingAwake = wanted;
         SetThreadExecutionState(wanted ? continuous | displayRequired : continuous);
@@ -266,19 +276,64 @@ static class Program
         catch (Exception e) { Log("After change: " + e.Message); }
     }
 
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+    delegate void WinEventProc(IntPtr hook, uint type, IntPtr window, int obj, int child, uint thread, uint time);
+    [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module, WinEventProc proc, uint process, uint thread, uint flags);
+    static readonly WinEventProc desktopSwitch = delegate { if (glide != null) glide.Reset(); }; // keep alive
+
     static readonly HotkeySequence sequence = new HotkeySequence();
     static readonly AutoResetEvent pressed = new AutoResetEvent(false);
     static volatile HotkeyAction requested;
-    static readonly HookProc hook = OnKey; // keep alive for the native side
+    static readonly HookProc hook = OnKey, mouseHook = OnMouse; // keep alive for the native side
+    static volatile bool requestedOnMac;
 
     // Must return fast: all DDC work happens on the worker thread. Keys are never stored or logged.
     static IntPtr OnKey(int code, IntPtr msg, IntPtr data)
     {
         if (code == 0)
         {
-            int m = (int)msg, vk = Marshal.ReadInt32(data);
-            bool hide = sequence.Key(vk, m == 0x0100 || m == 0x0104, Environment.TickCount & 0x7FFFFFFF);
-            if (sequence.Fired != HotkeyAction.None) { requested = sequence.Fired; pressed.Set(); }
+            int m = (int)msg, vk = Marshal.ReadInt32(data), scan = Marshal.ReadInt32(data, 4), flags = Marshal.ReadInt32(data, 8);
+            bool down = m == 0x0100 || m == 0x0104;
+            bool hide = sequence.Key(vk, down, Environment.TickCount & 0x7FFFFFFF);
+            if (sequence.Fired != HotkeyAction.None)
+            {
+                var action = sequence.Fired;
+                if (action != HotkeyAction.Input || glide == null || !glide.Toggle())
+                {
+                    requestedOnMac = glide != null && glide.Remote;
+                    if (glide != null) glide.Leave(null);
+                    requested = action == HotkeyAction.Input ? HotkeyAction.UsbOnly : action;
+                    pressed.Set();
+                }
+            }
+            if (hide) return (IntPtr)1;
+            // Scroll Lock starts the sequences. Volume and media keys stay with Windows, as does the extra Ctrl of AltGr.
+            bool media = vk >= 0xA6 && vk <= 0xB7;
+            if (glide != null && vk != HotkeySequence.Scroll && !media)
+            {
+                if (scan == 0x21D) { if (glide.FakeCtrl(down)) return (IntPtr)1; }
+                else if (glide.Key((scan & 0xFF) | ((flags & 1) != 0 ? 0x100 : 0), down)) return (IntPtr)1;
+            }
+        }
+        return CallNextHookEx(IntPtr.Zero, code, msg, data);
+    }
+
+    static IntPtr OnMouse(int code, IntPtr msg, IntPtr data)
+    {
+        if (code == 0)
+        {
+            int m = (int)msg, high = Marshal.ReadInt32(data, 8) >> 16;
+            bool hide = false;
+            switch (m)
+            {
+                case 0x200: hide = glide.MouseMove(Marshal.ReadInt32(data), Marshal.ReadInt32(data, 4)); break;
+                case 0x201: case 0x202: hide = glide.MouseButton(0, m == 0x201); break;
+                case 0x204: case 0x205: hide = glide.MouseButton(1, m == 0x204); break;
+                case 0x207: case 0x208: hide = glide.MouseButton(2, m == 0x207); break;
+                case 0x20B: case 0x20C: hide = glide.MouseButton(high == 2 ? 4 : 3, m == 0x20B); break;
+                case 0x20A: case 0x20E: hide = glide.MouseWheel(high, m == 0x20E); break;
+            }
             if (hide) return (IntPtr)1;
         }
         return CallNextHookEx(IntPtr.Zero, code, msg, data);
@@ -288,7 +343,7 @@ static class Program
     {
         while (true)
         {
-            try { if (pressed.WaitOne(2000)) Run(requested); else { Trace(); Watch(); KeepHalfVisible(); } }
+            try { if (pressed.WaitOne(2000)) Run(requested); else { Trace(); Watch(); KeepHalfVisible(); if (glide != null) glide.SetSplit(IsSplit()); } }
             catch (Exception e) { Log("Worker: " + e.Message); }
         }
     }
@@ -299,6 +354,13 @@ static class Program
         dry = Array.IndexOf(args, "--dry-run") >= 0;
         if (Array.IndexOf(args, "--hdmi1") >= 0) usbUpInput = 0x11;
         if (Array.IndexOf(args, "--hdmi2") >= 0) usbUpInput = 0x12;
+        if (Array.IndexOf(args, "--new-key") >= 0) 
+        {
+            if (File.Exists(KeyFile)) { Log("There is a key already. Delete it first to make a new one: " + KeyFile); return 1; }
+            File.WriteAllText(KeyFile, SecureLink.NewKey());
+            Log("New key: " + KeyFile);
+            return 0;
+        }
         if (Array.IndexOf(args, "--status") >= 0)
         {
             try
@@ -316,6 +378,24 @@ static class Program
         using (new Mutex(true, "EvniaKvmHotkey", out first))
         {
             if (!first) return 2;
+            // The hooks report real pixels, so all other coordinates have to be real pixels too.
+            try { if (!SetProcessDpiAwarenessContext((IntPtr)(-4))) SetProcessDPIAware(); }
+            catch (EntryPointNotFoundException) { SetProcessDPIAware(); }
+            int g = Array.IndexOf(args, "--mouse");
+            if (g >= 0 && g + 1 < args.Length)
+            {
+                try { glide = new Glide(args[g + 1].Split(','), SecureLink.LoadKey(KeyFile), Log); }
+                catch (Exception e) { Log("Mouse: " + e.Message); }
+                if (glide != null)
+                {
+                    if (SetWindowsHookExW(14, mouseHook, GetModuleHandleW(null), 0) == IntPtr.Zero) { Log("Mouse hook failed: " + Marshal.GetLastWin32Error()); glide = null; }
+                    else
+                    {
+                        SetWinEventHook(0x0020, 0x0020, IntPtr.Zero, desktopSwitch, 0, 0, 0); // EVENT_SYSTEM_DESKTOPSWITCH
+                        Microsoft.Win32.SystemEvents.SessionSwitch += delegate { glide.Reset(); };
+                    }
+                }
+            }
             if (SetWindowsHookExW(13, hook, GetModuleHandleW(null), 0) == IntPtr.Zero)
             { Log("Keyboard hook failed: " + Marshal.GetLastWin32Error()); return 3; }
             int p = Array.IndexOf(args, "--watch");
@@ -330,7 +410,7 @@ static class Program
                 Microsoft.Win32.SystemEvents.SessionEnding += delegate { peer.Pause(); };
             }
             var t = new Thread(Work); t.IsBackground = true; t.Start();
-            Log("Started, waiting for Scroll Lock, Scroll Lock, then Enter, K Enter or P Enter");
+            Log("Started, waiting for Scroll Lock, Scroll Lock, then Enter, K Enter, U Enter or P Enter");
             Application.Run();
         }
         return 0;

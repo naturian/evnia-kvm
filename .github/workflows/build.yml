@@ -21,4 +21,4 @@ jobs:
       - run: bash -n macos/install.sh
       - run: >
           clang -Wall -Werror -fobjc-arc -framework Foundation -framework IOKit -framework CoreDisplay
-          -framework ApplicationServices macos/evnia-kvm.m -o /tmp/evnia-kvm
+          -framework ApplicationServices -framework Carbon -framework AppKit macos/evnia-kvm.m macos/glide.m -o /tmp/evnia-kvm

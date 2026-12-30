@@ -1,12 +1,12 @@
 // Evnia 49M2C8900 on USB-C, Apple Silicon. Switches USB (KVM) first, then the picture.
 // Build: clang -fobjc-arc -framework Foundation -framework IOKit -framework CoreDisplay \
-//        -framework ApplicationServices evnia-kvm.m -o evnia-kvm
+//        -framework ApplicationServices evnia-kvm.m glide.m -framework Carbon -framework AppKit -o evnia-kvm
 // Use:   ./evnia-kvm status | usbup [input] | usbc | usb [input] | split [input] | listen [input] | watch
 //        input = dp, hdmi1 or hdmi2: the video input of the computer on "USB Up", default dp
 //        --dry-run at the end only prints what would be sent
 // "listen" needs Accessibility permission. After pressing Scroll Lock twice:
 //   Enter     switch to the computer on "USB Up"; while the screen is split, only USB
-//   K, Enter  switch only USB
+//   K or U, Enter  switch only USB
 //   P, Enter  split the screen (PBP) or show one picture again
 // "watch" exchanges a sign of life with the Windows program and fetches USB and picture if that computer crashes.
 // Keys are only compared with these sequences, never stored or logged.
@@ -459,11 +459,13 @@ static int watch(int port) {
     }
 }
 
+void glideStart(NSString *keyPath);
+
 static CFMachPortRef tap;
 static dispatch_queue_t worker;
 static NSString *inputName;
 
-enum { KEY_SCROLL = 107, KEY_RETURN = 36, KEY_ENTER = 76, KEY_K = 40, KEY_P = 35 };
+enum { KEY_SCROLL = 107, KEY_RETURN = 36, KEY_ENTER = 76, KEY_K = 40, KEY_P = 35, KEY_U = 32 };
 static int taps, letter, hideLetterUp;
 static double lastKey;
 static BOOL hideEnterUp;
@@ -472,7 +474,7 @@ static BOOL hideEnterUp;
 static BOOL handleKey(int key, BOOL down, BOOL repeat, double now, Action *fired) {
     *fired = None;
     BOOL enter = key == KEY_RETURN || key == KEY_ENTER;
-    BOOL letterKey = key == KEY_K || key == KEY_P;
+    BOOL letterKey = key == KEY_K || key == KEY_P || key == KEY_U;
     if (!down) {
         if (enter && hideEnterUp) { hideEnterUp = NO; return YES; }
         if (letterKey && hideLetterUp == key) { hideLetterUp = 0; return YES; }
@@ -495,7 +497,7 @@ static BOOL handleKey(int key, BOOL down, BOOL repeat, double now, Action *fired
     }
     BOOL hit = inTime && enter;
     if (hit) {
-        *fired = letter == KEY_K ? UsbOnly : letter == KEY_P ? Split : ToUsbUp;
+        *fired = letter == KEY_K || letter == KEY_U ? UsbOnly : letter == KEY_P ? Split : ToUsbUp;
         hideEnterUp = YES;
     }
     taps = 0;
@@ -542,6 +544,7 @@ static int listenForKeys(void) {
     CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(NULL, tap, 0);
     CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
     printf("Waiting for Scroll Lock, Scroll Lock, then Enter, K Enter or P Enter\n");
+    glideStart([NSBundle.mainBundle.executableURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"evnia-mouse.key"].path);
     CFRunLoopRun();
     return 0;
 }

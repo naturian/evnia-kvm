@@ -1,12 +1,12 @@
 using System;
 
-public enum HotkeyAction { None, Switch, UsbOnly, Split }
+public enum HotkeyAction { None, Switch, Input, UsbOnly, Split }
 
-// ATEN-style sequences: Scroll Lock, Scroll Lock, then Enter, or K / P followed by Enter.
+// ATEN-style sequences: Scroll Lock, Scroll Lock, then Enter, or K / U / P followed by Enter.
 // Keeps no key history.
 public sealed class HotkeySequence
 {
-    public const int Scroll = 0x91, Enter = 0x0D, UsbOnlyKey = 0x4B, SplitKey = 0x50; // K, P
+    public const int Scroll = 0x91, Enter = 0x0D, InputKey = 0x4B, UsbOnlyKey = 0x55, SplitKey = 0x50; // K, U, P
     const int DoubleTapMs = 600, NextKeyMs = 2000;
     int taps, letter, swallowLetterUp; long last; bool scrollDown, swallowEnterUp;
     public HotkeyAction Fired { get; private set; }
@@ -34,7 +34,7 @@ public sealed class HotkeySequence
             return false;
         }
         bool inTime = taps == 2 && ms - last <= NextKeyMs;
-        if (inTime && letter == 0 && (vk == UsbOnlyKey || vk == SplitKey))
+        if (inTime && letter == 0 && (vk == InputKey || vk == UsbOnlyKey || vk == SplitKey))
         {
             letter = swallowLetterUp = vk; last = ms;
             return true;
@@ -42,7 +42,7 @@ public sealed class HotkeySequence
         bool hit = inTime && vk == Enter;
         if (hit)
         {
-            Fired = letter == UsbOnlyKey ? HotkeyAction.UsbOnly : letter == SplitKey ? HotkeyAction.Split : HotkeyAction.Switch;
+            Fired = letter == InputKey ? HotkeyAction.Input : letter == UsbOnlyKey ? HotkeyAction.UsbOnly : letter == SplitKey ? HotkeyAction.Split : HotkeyAction.Switch;
             swallowEnterUp = true;
         }
         taps = 0; letter = 0;

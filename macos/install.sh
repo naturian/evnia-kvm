@@ -12,7 +12,8 @@ plist="$HOME/Library/LaunchAgents/$label.plist"
 
 mkdir -p "$dir" "$HOME/Library/LaunchAgents"
 clang -fobjc-arc -framework Foundation -framework IOKit -framework CoreDisplay \
-  -framework ApplicationServices "$here/evnia-kvm.m" -o "$dir/evnia-kvm-do"
+  -framework ApplicationServices -framework Carbon -framework AppKit \
+  "$here/evnia-kvm.m" "$here/glide.m" -o "$dir/evnia-kvm-do"
 
 # macOS ties the Accessibility permission to the exact file, so keep an existing listener.
 # Use FORCE=1 ./install.sh to replace it, and grant the permission again afterwards.
@@ -20,7 +21,10 @@ if [ ! -e "$dir/evnia-kvm" ] || [ -n "${FORCE:-}" ]; then
   rm -f "$dir/evnia-kvm"
   cp "$dir/evnia-kvm-do" "$dir/evnia-kvm"
   codesign --force -s - --identifier evnia-kvm "$dir/evnia-kvm"
+else
+  echo "Kept the existing evnia-kvm. New keys or the shared mouse need FORCE=1 and a new permission."
 fi
+[ ! -f "$dir/evnia-mouse.key" ] || chmod 600 "$dir/evnia-mouse.key"
 
 cat > "$plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
