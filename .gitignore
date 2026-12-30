@@ -1,0 +1,3 @@
+*.exe
+*.log
+/macos/evnia-kvm

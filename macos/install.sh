@@ -1,0 +1,34 @@
+#!/bin/bash
+# Builds evnia-kvm into ~/Applications/evnia-kvm and starts it at login.
+# Usage: ./install.sh [dp|hdmi1|hdmi2]   (input of the computer on "USB Up", default dp)
+set -euo pipefail
+input="${1:-dp}"
+case "$input" in dp|hdmi1|hdmi2) ;; *) echo "usage: $0 [dp|hdmi1|hdmi2]" >&2; exit 64;; esac
+
+here="$(cd "$(dirname "$0")" && pwd)"
+dir="$HOME/Applications/evnia-kvm"
+label="io.github.naturian.evnia-kvm"
+plist="$HOME/Library/LaunchAgents/$label.plist"
+
+mkdir -p "$dir" "$HOME/Library/LaunchAgents"
+clang -fobjc-arc -framework Foundation -framework IOKit -framework CoreDisplay \
+  -framework ApplicationServices "$here/evnia-kvm.m" -o "$dir/evnia-kvm"
+
+cat > "$plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key><array><string>$dir/evnia-kvm</string><string>listen</string><string>$input</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardOutPath</key><string>$dir/evnia-kvm.log</string>
+  <key>StandardErrorPath</key><string>$dir/evnia-kvm.log</string>
+</dict></plist>
+PLIST
+
+launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+launchctl bootstrap "gui/$(id -u)" "$plist"
+echo "Installed. Allow evnia-kvm under System Settings > Privacy & Security > Accessibility."
