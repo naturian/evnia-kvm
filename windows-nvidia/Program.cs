@@ -20,6 +20,7 @@ static class Program
     static int usbUpInput = 0x0F; // DisplayPort; HDMI 1 = 11, HDMI 2 = 12
 
     delegate IntPtr HookProc(int code, IntPtr msg, IntPtr data);
+    [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
     [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookExW(int id, HookProc proc, IntPtr module, uint thread);
     [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr msg, IntPtr data);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
@@ -291,10 +292,13 @@ static class Program
     // Must return fast: all DDC work happens on the worker thread. Keys are never stored or logged.
     static IntPtr OnKey(int code, IntPtr msg, IntPtr data)
     {
-        if (code == 0)
+        if (code == 0 && Marshal.ReadIntPtr(data, 16) != Replay.Mark)
         {
             int m = (int)msg, vk = Marshal.ReadInt32(data), scan = Marshal.ReadInt32(data, 4), flags = Marshal.ReadInt32(data, 8);
             bool down = m == 0x0100 || m == 0x0104;
+            // Windows adds Shift events of its own around Shift and the keypad. They must not count as input of this computer.
+            if (glide != null && glide.Visited && (vk == 0xA0 || vk == 0xA1)) return CallNextHookEx(IntPtr.Zero, code, msg, data);
+            if (glide != null && (flags & 0x10) == 0) glide.OwnInput();
             bool hide = sequence.Key(vk, down, Environment.TickCount & 0x7FFFFFFF);
             if (sequence.Fired != HotkeyAction.None)
             {
@@ -319,12 +323,29 @@ static class Program
         return CallNextHookEx(IntPtr.Zero, code, msg, data);
     }
 
+    // Windows removes a hook without notice if it was too slow a few times. Then the pointer moves, but the hook is not called.
+    static IntPtr mouseHandle; static volatile bool mouseSeen; static System.Drawing.Point lastPointer;
+    static void CheckMouseHook()
+    {
+        var now = Cursor.Position;
+        bool moved = now != lastPointer, seen = mouseSeen;
+        lastPointer = now; mouseSeen = false;
+        if (!moved || seen || Replay.Blocked()) return;
+        IntPtr fresh = SetWindowsHookExW(14, mouseHook, GetModuleHandleW(null), 0);
+        if (fresh == IntPtr.Zero) return;
+        UnhookWindowsHookEx(mouseHandle);
+        mouseHandle = fresh;
+        Log("Mouse: Windows had stopped reporting the mouse, asked for it again");
+    }
+
     static IntPtr OnMouse(int code, IntPtr msg, IntPtr data)
     {
-        if (code == 0)
+        mouseSeen = true;
+        if (code == 0 && Marshal.ReadIntPtr(data, 24) != Replay.Mark)
         {
             int m = (int)msg, high = Marshal.ReadInt32(data, 8) >> 16;
             bool hide = false;
+            if ((Marshal.ReadInt32(data, 12) & 1) == 0) glide.OwnInput();
             switch (m)
             {
                 case 0x200: hide = glide.MouseMove(Marshal.ReadInt32(data), Marshal.ReadInt32(data, 4)); break;
@@ -377,7 +398,7 @@ static class Program
         bool first;
         using (new Mutex(true, "EvniaKvmHotkey", out first))
         {
-            if (!first) return 2;
+            if (!first) { Log("Already running, quit it first"); return 2; }
             // The hooks report real pixels, so all other coordinates have to be real pixels too.
             try { if (!SetProcessDpiAwarenessContext((IntPtr)(-4))) SetProcessDPIAware(); }
             catch (EntryPointNotFoundException) { SetProcessDPIAware(); }
@@ -388,9 +409,12 @@ static class Program
                 catch (Exception e) { Log("Mouse: " + e.Message); }
                 if (glide != null)
                 {
-                    if (SetWindowsHookExW(14, mouseHook, GetModuleHandleW(null), 0) == IntPtr.Zero) { Log("Mouse hook failed: " + Marshal.GetLastWin32Error()); glide = null; }
+                    mouseHandle = SetWindowsHookExW(14, mouseHook, GetModuleHandleW(null), 0);
+                    if (mouseHandle == IntPtr.Zero) { Log("Mouse hook failed: " + Marshal.GetLastWin32Error()); glide = null; }
                     else
                     {
+                        var check = new System.Windows.Forms.Timer(); check.Interval = 3000;
+                        check.Tick += delegate { CheckMouseHook(); }; check.Start();
                         SetWinEventHook(0x0020, 0x0020, IntPtr.Zero, desktopSwitch, 0, 0, 0); // EVENT_SYSTEM_DESKTOPSWITCH
                         Microsoft.Win32.SystemEvents.SessionSwitch += delegate { glide.Reset(); };
                     }

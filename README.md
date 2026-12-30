@@ -7,7 +7,8 @@ Press **Scroll Lock twice**, as on ATEN KVM switches, and then:
 | Keys | Action |
 |---|---|
 | **Enter** | Switch to the other computer: USB first, then the picture. While the screen is split, only USB. |
-| **K**, **Enter** | Switch only USB (keyboard, mouse and everything else on the monitor's hub) |
+| **U**, **Enter** | Switch only USB (keyboard, mouse and everything else on the monitor's hub) |
+| **K**, **Enter** | Switch only mouse and keyboard. In split screen over the network, if [that is set up](#one-mouse-for-both-halves). Otherwise the same as U. |
 | **P**, **Enter** | Split the screen, or show one picture again. The computer that has the keyboard stays on the screen. |
 
 Unofficial project, not affiliated with Philips, TPV or MMD.
@@ -43,7 +44,7 @@ No download of a compiler is needed, Windows includes one.
    .\EvniaKvm.exe --status
    ```
 
-3. Start `EvniaKvm.exe`. It runs in the background without a window. The keys toggle between "USB C" and "USB Up".
+3. Start `EvniaKvm.exe`. It runs in the background without a window. The keys toggle between "USB C" and "USB Up". To update, quit it in Task Manager, run `build.cmd` again and restart it.
 
 If the computer on "USB Up" uses HDMI, add `--hdmi1` or `--hdmi2`. `--toggle`, `--usb` and `--split` do one action without the keys. With `--dry-run` in front, they only log what would be sent.
 
@@ -64,7 +65,9 @@ This builds the tool, installs it to `~/Applications/evnia-kvm` and starts it at
 launchctl kickstart -k gui/$(id -u)/io.github.naturian.evnia-kvm
 ```
 
-There are two files. `evnia-kvm` only listens for the keys and needs the permission. `evnia-kvm-do` talks to the monitor. To update, run `./install.sh` again: it replaces only `evnia-kvm-do`, so the permission stays valid. `FORCE=1 ./install.sh` replaces both; remove the old entry from the Accessibility list then and add the new file.
+There are two files. `evnia-kvm` listens for the keys and, if you set that up, shares mouse and keyboard over the network. It needs the permission. `evnia-kvm-do` talks to the monitor. To update, run `./install.sh` again: it replaces only `evnia-kvm-do`, so the permission stays valid. `FORCE=1 ./install.sh` replaces both, which new keys and the shared mouse need. Remove the old entry from the Accessibility list then and add the new file.
+
+If you have a code signing certificate, `SIGN_ID="<its name>" ./install.sh` replaces both and signs `evnia-kvm` with it. macOS then ties the permission to the certificate instead of the exact file, so it stays valid when you update the same way. Changing to a certificate needs the permission once more.
 
 On a Mac, Scroll Lock arrives as F14, which may be assigned to "Decrease display brightness". If so, turn that shortcut off under **System Settings > Keyboard > Keyboard Shortcuts > Display**.
 
@@ -81,6 +84,43 @@ rm ~/Library/LaunchAgents/io.github.naturian.evnia-kvm*.plist
 rm -r ~/Applications/evnia-kvm
 ```
 
+## One mouse for both halves
+
+In split screen, the mouse can move from one half to the other, and the keyboard goes with it. This works from either computer: the one that has USB sends its input to the other over the network. USB itself stays where it is, so nothing has to reconnect.
+
+- Push the pointer against the edge between the halves, or press Scroll Lock twice, then **K**, **Enter**. The same way leads back.
+- The computer on "USB Up" has to be the left half and the one on USB-C the right one, as this tool sets it up.
+- Other devices on the hub, such as a headset or a drive, do not move along. Use **U**, **Enter** for them.
+- If you end the split screen while the pointer is on the other half, that computer stays on the screen and gets USB.
+- The clipboard is not shared, and files cannot be dragged across.
+
+To set it up:
+
+1. On Windows, create a key. It is written to `evnia-mouse.key` next to the program:
+
+   ```powershell
+   .\EvniaKvm.exe --new-key
+   ```
+
+2. Copy this file to `~/Applications/evnia-kvm/` on the Mac, over a connection you trust. Anyone who has it can control both computers, so do not keep other copies.
+3. On the Mac, run `FORCE=1 ./install.sh`, or with `SIGN_ID` as above, and grant the Accessibility permission again if it was replaced.
+4. On Windows, quit the running program in Task Manager first. Then start it with the name or address of the Mac, and add the same options to the shortcut in `shell:startup`. `--mouse` can be combined with `--watch`:
+
+   ```powershell
+   .\EvniaKvm.exe --mouse <Mac> --watch <Mac>
+   ```
+
+`evnia-kvm.log` then says "Mouse: connected".
+
+The Mac listens on TCP port 52849. The connection is encrypted and authenticated with the key (AES-256-CTR and HMAC-SHA256, with new session keys for each connection). This is our own small protocol and has not been audited. There is no forward secrecy: whoever records the connection and gets the key later can read what was typed. Use it only in your own network, and do not make the port reachable from the internet.
+
+Where it stops:
+
+- **Windows with administrator rights:** While such a window is in front, or a UAC prompt or the lock screen is showing, the pointer does not change sides.
+- **Password fields on the Mac:** macOS hides the keyboard from other programs while one is active, so you cannot leave for Windows then.
+- **Keyboard layout:** Keys are sent by their position, and the computer you control applies its own layout. The Windows key becomes Cmd and the other way round.
+- **Lost connection:** The pointer returns after about 1.5 seconds.
+
 ## If a computer crashes
 
 Whoever switches to a crashed computer has no working keyboard to switch back. For this, both programs can watch each other over the home network. If the computer that has USB stops answering for about 30 seconds, the other one fetches USB, and in full screen also the picture.
@@ -90,17 +130,17 @@ Whoever switches to a crashed computer has no working keyboard to switch back. F
 - The computers have to have been in contact once before. Without its own network, a computer does nothing.
 - If the computer you work on loses its network for more than 30 seconds, the other one takes over. Switch back with the keys.
 
-The Mac is set up for this by `install.sh`. On Windows, start `EvniaKvm.exe --watch <name or address of the Mac>`. The Mac listens on TCP port 52848. They exchange signs of life, and Windows asks the Mac to turn its display on after a switch. There is no encryption or password, so use it only in a trusted network.
+The Mac is set up for this by `install.sh`. On Windows, quit the running program, start `EvniaKvm.exe --watch <name or address of the Mac>` and add the option to the shortcut in `shell:startup`. The Mac listens on TCP port 52848. They exchange signs of life, and Windows asks the Mac to turn its display on after a switch. This connection has no encryption or password, so use it only in a trusted network.
 
 ## Good to know
 
-- **Keyboard access:** To recognise the sequence, the tool sees all key presses. It only compares them with the sequence and never stores, logs or sends them. Security software may still flag this. On a work computer, ask your IT department first.
+- **Keyboard access:** To recognise the sequence, the tool sees all key presses. It compares them with the sequence and never stores or logs them. It sends them only if you set up the shared mouse, only to your other computer, and only while you control it. Security software may still flag this. On a work computer, ask your IT department first.
 - **"Auto" is off afterwards:** The KVM stays on the port that was set last. You can choose "Auto" again in the monitor menu under Setup > USB Setting > KVM.
 - **USB missing on the PC after a switch ("Unknown USB Device", Code 43):** We saw this several times, mostly when the hub came back from a sleeping Mac. It has not happened again since we disabled the USB drivers named below, but that was only tested briefly. To recover, wake the other computer, switch to it and back again. If that does not help, restart the PC.
 - **Closed MacBooks fall asleep** as soon as they lose the picture, for example when you leave the split screen. On AC power, running `caffeinate -s` on the Mac kept it awake in our tests. Its display still turns off when the monitor drops it for a moment, which also happens when the screen is split, and its half then shows "no input". With `--watch` set up, the Mac turns its display on again by itself. Otherwise press a key on it.
 - **USB capture and forwarding tools:** USBPcap, usbipd-win, VirtualBox and similar tools hook into the Windows USB drivers. If USB causes trouble, disable or remove them first. On our PC, Windows once stopped noticing any USB change until it was restarted, right after VirtualBox had taken over a USB device. With these drivers disabled, seven automatic round trips in a row worked, including one from a sleeping Mac. This is a strong hint, not proof.
 - **Close Evnia Precision Center:** It talks to the monitor on the same channel, and the replies get mixed. The tool then sends nothing rather than something wrong.
-- **Split screen:** Each half is 2560 x 1440. Windows may move your windows when the resolution changes. If a half stays black, turn the split screen off and on again. Windows normally turns the display off without input. While the screen is split and USB is on the other computer, the program prevents that.
+- **Split screen:** Each half is 2560 x 1440. Windows may move your windows when the resolution changes. If a half stays or turns black, turn the split screen off and on again. We once saw this in the middle of work although Windows kept sending a picture, and do not know the cause. Windows normally turns the display off without input. While the screen is split and USB is on the other computer, the program prevents that.
 
 ## DDC/CI commands
 
@@ -128,7 +168,7 @@ All manufacturer codes answer as `E2`, so a reply does not show which one it bel
 
 ## Tests
 
-`powershell -File tests\logic.ps1` checks the key sequences and the crash rules. It needs no monitor and sends nothing.
+`powershell -File tests\logic.ps1` checks the key sequences, the crash rules and the encrypted connection. It needs no monitor and sends nothing.
 
 ## Related projects
 

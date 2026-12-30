@@ -1,4 +1,6 @@
-// Receives mouse and keyboard input from the Windows program over an encrypted connection and plays it on this Mac.
+// Shares mouse and keyboard with the Windows program over an encrypted connection while the screen is split.
+// If they are connected to Windows, their input is played here. If they are on this Mac, the pointer can be pushed over
+// the left edge, and their input is sent to Windows.
 // The record format is described in windows-nvidia/SecureLink.cs. Needs the Accessibility permission.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
@@ -95,8 +97,8 @@ static BOOL linkOpen(Link *l, int s, const uint8_t *key, BOOL client) {
 }
 
 static BOOL linkSend(Link *l, const uint8_t *plain, int length) {
-    uint8_t record[2 + 64 + 32];
-    if (length < 1 || length > 64) return NO;
+    uint8_t record[2 + 512 + 32];
+    if (length < 1 || length > 512) return NO;
     record[0] = length >> 8;
     record[1] = length;
     memcpy(record + 2, plain, length);
@@ -215,9 +217,12 @@ static CGPoint pointer(void) {
 // Posting takes a moment to arrive, so right after it the own position is the newer one.
 static CGPoint position(Player *p) { return CFAbsoluteTimeGetCurrent() - p->lastPost < 0.1 ? p->at : pointer(); }
 
+enum { MARK = 0x45564E49 }; // marks our own events, so that they are not sent back
+
 static void postMouse(Player *p, CGEventType type, CGPoint at, int button, int dx, int dy, int clicks) {
     CGEventRef e = CGEventCreateMouseEvent(p->source, type, at, (CGMouseButton)button);
     if (!e) return;
+    CGEventSetIntegerValueField(e, kCGEventSourceUserData, MARK);
     CGEventSetIntegerValueField(e, kCGMouseEventDeltaX, dx);
     CGEventSetIntegerValueField(e, kCGMouseEventDeltaY, dy);
     CGEventSetIntegerValueField(e, kCGMouseEventButtonNumber, button);
@@ -245,6 +250,7 @@ static void postKey(Player *p, int key, BOOL down, BOOL repeat) {
     p->keys[key] = down;
     CGEventRef e = CGEventCreateKeyboardEvent(p->source, key, down);
     if (!e) return;
+    CGEventSetIntegerValueField(e, kCGEventSourceUserData, MARK);
     CGEventFlags special = CGEventGetFlags(e) & (kCGEventFlagMaskNumericPad | kCGEventFlagMaskSecondaryFn);
     CGEventSetFlags(e, special | heldModifiers(p));
     if (repeat) CGEventSetIntegerValueField(e, kCGKeyboardEventAutorepeat, 1);
@@ -302,24 +308,282 @@ static int movePointer(Player *p, int dx, int dy) {
     return -1;
 }
 
+// ---- Sending: mouse and keyboard are on this Mac and control Windows
+
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;      // the variables of this section
+static pthread_mutex_t sending = PTHREAD_MUTEX_INITIALIZER;   // the connection
+static Link *live;
+static dispatch_queue_t outbox;
+static NSMutableData *waiting;
+static BOOL remote, windowsReady, visited, scheduled, capsChanged, localKeys[128], remoteKeys[128];
+static int localButtons, remoteButtons, edgePush;
+static double moveX, moveY;
+static long long lastHeard;
+static CGPoint parked;
+static CFMachPortRef mouseTap;
+
+static BOOL sendNow(const uint8_t *data, int length) {
+    pthread_mutex_lock(&sending);
+    BOOL ok = live && linkSend(live, data, length);
+    if (!ok && live) shutdown(live->socket, SHUT_RDWR);
+    pthread_mutex_unlock(&sending);
+    return ok;
+}
+
+static void put16(uint8_t *at, int v) { v = MAX(-32767, MIN(32767, v)); at[0] = v >> 8; at[1] = v; }
+
+static void flushMove(void) {
+    int x = moveX, y = moveY;
+    if (!x && !y) return;
+    moveX -= x;
+    moveY -= y;
+    uint8_t m[5] = {'M'};
+    put16(m + 1, x);
+    put16(m + 3, y);
+    [waiting appendBytes:m length:5];
+}
+
+static int messageSize(uint8_t type) {
+    return type == 'M' || type == 'W' ? 5 : type == 'K' ? 4 : type == 'B' || type == 'E' || type == 'R' ? 3 : 1;
+}
+
+// Sends what has gathered in the last few milliseconds. Call with the lock held.
+static void schedule(void) {
+    if (scheduled) return;
+    scheduled = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_MSEC), outbox, ^{
+        while (YES) {
+            uint8_t record[512];
+            int used = 0;
+            pthread_mutex_lock(&gate);
+            flushMove();
+            const uint8_t *w = waiting.bytes;
+            while (used < (int)waiting.length && used + messageSize(w[used]) <= 480) used += messageSize(w[used]);
+            memcpy(record, w, used);
+            [waiting replaceBytesInRange:NSMakeRange(0, used) withBytes:NULL length:0];
+            if (!used) scheduled = NO;
+            pthread_mutex_unlock(&gate);
+            if (!used) return;
+            // Filled up, so that the length does not show whether it was a key or a movement.
+            while (used % 16) record[used++] = ' ';
+            sendNow(record, used);
+        }
+    });
+}
+
+static void queueMessage(const uint8_t *message, int length) { flushMove(); [waiting appendBytes:message length:length]; schedule(); }
+
+// Keeps only what is really still held. Call with the lock held.
+static void forgetReleased(void) {
+    for (int k = 0; k < 128; k++) if ((localKeys[k] || remoteKeys[k]) && !CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, k)) localKeys[k] = remoteKeys[k] = NO;
+    for (int b = 0; b < 5; b++) if (!CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, b)) { localButtons &= ~(1 << b); remoteButtons &= ~(1 << b); }
+}
+
+// macOS lets only the program in front hold or hide the pointer. This property, which other programs of this kind use as
+// well, lifts that for hiding. As the pointer still moves, onMouse also puts it back.
+extern int _CGSDefaultConnection(void);
+extern CGError CGSSetConnectionProperty(int connection, int target, CFStringRef key, CFTypeRef value);
+
+static void holdPointer(BOOL hold) {
+    if (hold) {
+        CGSSetConnectionProperty(_CGSDefaultConnection(), _CGSDefaultConnection(), CFSTR("SetsCursorInBackground"), kCFBooleanTrue);
+        CGDisplayHideCursor(kCGDirectMainDisplay);
+    } else CGDisplayShowCursor(kCGDirectMainDisplay);
+    CGAssociateMouseAndMouseCursorPosition(!hold);
+}
+
+static void enterWindows(CGPoint from) {
+    CGRect s = findScreen();
+    forgetReleased(); // password fields may have hidden a release
+    remote = YES;
+    edgePush = remoteButtons = 0;
+    moveX = moveY = 0;
+    memset(remoteKeys, 0, sizeof remoteKeys);
+    parked = (CGPoint){s.origin.x, MAX(s.origin.y, MIN(from.y, CGRectGetMaxY(s) - 1))};
+    holdPointer(YES);
+    CGWarpMouseCursorPosition(parked);
+    uint8_t m[3] = {'E'};
+    put16(m + 1, (parked.y - s.origin.y) * 32767 / s.size.height);
+    queueMessage(m, 3);
+}
+
+// height: 0 to 32767, or -1 to stay where the pointer was parked
+static void leaveWindows(int height) {
+    if (!remote) return;
+    remote = NO;
+    moveX = moveY = 0;
+    queueMessage((const uint8_t *)"L", 1); // releases everything that is still pressed on Windows
+    CGRect s = findScreen();
+    if (height >= 0) parked.y = s.origin.y + height * (s.size.height - 1) / 32767;
+    CGWarpMouseCursorPosition((CGPoint){parked.x + 3, parked.y});
+    holdPointer(NO);
+    // Hiding Caps Lock does not keep this Mac from switching it, so switch it back.
+    if (capsChanged) { capsChanged = NO; dispatch_async(outbox, ^{ capsLock(YES); }); }
+}
+
+BOOL glideRemote(void) { pthread_mutex_lock(&gate); BOOL r = remote; pthread_mutex_unlock(&gate); return r; }
+void glideLeave(void) { pthread_mutex_lock(&gate); leaveWindows(-1); pthread_mutex_unlock(&gate); }
+
+// Changes sides without the edge. Returns NO if that is not possible now.
+BOOL glideToggle(void) {
+    pthread_mutex_lock(&gate);
+    // In password fields macOS hides the keyboard from other programs, so it could not be sent.
+    BOOL ok = remote || (windowsReady && !visited && !localButtons && !IsSecureEventInputEnabled());
+    if (remote) leaveWindows(-1);
+    else if (ok) enterWindows(pointer());
+    pthread_mutex_unlock(&gate);
+    return ok;
+}
+
+// After macOS has switched an event tap off for a while, releases may have been missed.
+void glideReset(void) {
+    pthread_mutex_lock(&gate);
+    leaveWindows(-1);
+    forgetReleased();
+    pthread_mutex_unlock(&gate);
+}
+
+static BOOL silent(void) { return milliseconds() - lastHeard > 1500; }
+
+static int scanCode(int key, BOOL iso) {
+    if (iso && key == 10) return 0x29;
+    if (iso && key == 50) return 0x56;
+    for (int s = 1; s < (int)sizeof plainKeys; s++) if (plainKeys[s] == key) return s;
+    for (int s = 0x100; s < 0x160; s++) if (s != 0x136 && macKey(s, NO) == key) return s;
+    return -1;
+}
+
+static void sendKey(int scan, int state) {
+    uint8_t m[] = {'K', scan >> 8, scan, state};
+    queueMessage(m, 4);
+}
+
+// Returns YES if this Mac must not see the key event.
+BOOL glideKey(CGEventType type, CGEventRef e) {
+    int key = (int)CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode);
+    if (key < 0 || key > 127) return NO;
+    BOOL iso = KBGetLayoutType(CGEventGetIntegerValueField(e, kCGKeyboardEventKeyboardType)) == kKeyboardISO;
+    BOOL hide = NO;
+    pthread_mutex_lock(&gate);
+    BOOL down = type == kCGEventKeyDown;
+    if (type == kCGEventFlagsChanged) down = (CGEventGetFlags(e) & modifier(key) & 0xFFFF) != 0;
+    if (remote && silent()) leaveWindows(-1);
+    int scan = scanCode(key, iso);
+    if (key == 57) { // Caps Lock only reports changes
+        if (remote) { sendKey(0x3A, 1); sendKey(0x3A, 0); capsChanged = !capsChanged; hide = YES; }
+    } else if (!remote) {
+        // Every press that this Mac sees, even a repetition, needs its release here too.
+        if (down) { remoteKeys[key] = NO; localKeys[key] = YES; }
+        else if (remoteKeys[key]) { remoteKeys[key] = NO; hide = YES; }
+        else localKeys[key] = NO;
+    } else if (localKeys[key]) {
+        if (!down) localKeys[key] = NO;
+    } else {
+        BOOL again = down && remoteKeys[key];
+        remoteKeys[key] = down;
+        if (scan >= 0) sendKey(scan, down ? again ? 2 : 1 : 0);
+        hide = YES;
+    }
+    pthread_mutex_unlock(&gate);
+    return hide;
+}
+
+static void sendWheel(CGEventRef e) {
+    id natural = [NSUserDefaults.standardUserDefaults objectForKey:@"com.apple.swipescrolldirection"];
+    int sign = !natural || [natural boolValue] ? -1 : 1;
+    double amount[2];
+    if (CGEventGetIntegerValueField(e, kCGScrollWheelEventIsContinuous)) { // trackpad, in points
+        amount[0] = 3 * CGEventGetIntegerValueField(e, kCGScrollWheelEventPointDeltaAxis1);
+        amount[1] = 3 * CGEventGetIntegerValueField(e, kCGScrollWheelEventPointDeltaAxis2);
+    } else { // one step of a wheel is 120, and macOS adds acceleration
+        double steps[] = {CGEventGetDoubleValueField(e, kCGScrollWheelEventFixedPtDeltaAxis1), CGEventGetDoubleValueField(e, kCGScrollWheelEventFixedPtDeltaAxis2)};
+        for (int i = 0; i < 2; i++) amount[i] = steps[i] == 0 ? 0 : copysign(120 * MAX(1, MIN(3, round(fabs(steps[i]) / 3))), steps[i]);
+    }
+    if (amount[0] == 0 && amount[1] == 0) return;
+    uint8_t m[5] = {'W'};
+    put16(m + 1, sign * amount[0]);
+    put16(m + 3, -sign * amount[1]);
+    queueMessage(m, 5);
+}
+
+static CGEventRef onMouse(CGEventTapProxy proxy, CGEventType type, CGEventRef e, void *context) {
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) { glideReset(); CGEventTapEnable(mouseTap, true); return e; }
+    if (CGEventGetIntegerValueField(e, kCGEventSourceUserData) == MARK) return e;
+    BOOL hide = NO;
+    pthread_mutex_lock(&gate);
+    if (remote && silent()) leaveWindows(-1);
+    BOOL press = type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventOtherMouseDown;
+    BOOL release = type == kCGEventLeftMouseUp || type == kCGEventRightMouseUp || type == kCGEventOtherMouseUp;
+    if (press || release) {
+        int b = (int)CGEventGetIntegerValueField(e, kCGMouseEventButtonNumber), bit = b < 5 ? 1 << b : 0;
+        if (!remote) {
+            if (press) { localButtons |= bit; remoteButtons &= ~bit; }
+            else if (remoteButtons & bit) { remoteButtons &= ~bit; hide = YES; }
+            else localButtons &= ~bit;
+        } else if (release && (localButtons & bit)) localButtons &= ~bit;
+        else {
+            if (press) remoteButtons |= bit; else remoteButtons &= ~bit;
+            uint8_t m[] = {'B', b, press};
+            if (bit) queueMessage(m, 3);
+            hide = YES;
+        }
+    } else if (type == kCGEventScrollWheel) {
+        if (remote) { sendWheel(e); hide = YES; }
+    } else { // moved or dragged
+        double dx = CGEventGetDoubleValueField(e, kCGMouseEventDeltaX), dy = CGEventGetDoubleValueField(e, kCGMouseEventDeltaY);
+        if (remote) {
+            moveX += dx;
+            moveY += dy;
+            CGPoint at = CGEventGetLocation(e);
+            if (fabs(at.x - parked.x) + fabs(at.y - parked.y) > 20) CGWarpMouseCursorPosition(parked);
+            schedule();
+            hide = YES;
+        } else if (windowsReady && !visited && !localButtons && dx < 0) {
+            CGPoint at = CGEventGetLocation(e);
+            CGRect s = findScreen();
+            if (at.x <= s.origin.x + 1 && CGRectContainsPoint(s, (CGPoint){s.origin.x + 1, at.y}) && !onAnyDisplay((CGPoint){s.origin.x - 1, at.y})) {
+                edgePush -= dx;
+                if (edgePush >= 40 && !IsSecureEventInputEnabled()) { enterWindows(at); hide = YES; }
+            } else edgePush = 0;
+        } else if (dx > 0 || !windowsReady || visited || localButtons) edgePush = 0;
+    }
+    pthread_mutex_unlock(&gate);
+    return hide ? NULL : e;
+}
+
+static void disconnected(void) {
+    pthread_mutex_lock(&gate);
+    leaveWindows(-1);
+    windowsReady = visited = NO;
+    [waiting setLength:0];
+    pthread_mutex_unlock(&gate);
+}
+
 static int16_t number(const uint8_t *at) { return (int16_t)(at[0] << 8 | at[1]); }
 
 // Plays the messages of one record. Returns NO if the record makes no sense.
-static BOOL play(Player *p, Link *l, const uint8_t *d, int length) {
+static BOOL play(Player *p, const uint8_t *d, int length) {
     for (int i = 0; i < length;) {
-        int size = d[i] == 'M' || d[i] == 'W' ? 5 : d[i] == 'K' ? 4 : d[i] == 'B' || d[i] == 'E' ? 3 : 1;
+        int size = messageSize(d[i]);
         if (i + size > length) return NO;
         const uint8_t *v = d + i + 1;
         double now = CFAbsoluteTimeGetCurrent();
-        if (d[i] != '.' && now - p->lastActivity > 20) {
+        if (p->inside && now - p->lastActivity > 20) {
             static IOPMAssertionID activity;
             IOPMAssertionDeclareUserActivity(CFSTR("evnia-kvm mouse"), kIOPMUserActiveLocal, &activity);
             p->lastActivity = now;
         }
         switch (d[i]) {
-            case '.': break;
-            case 'L': releaseAll(p); break;
+            case ' ': break;
+            case 'S': pthread_mutex_lock(&gate); windowsReady = YES; pthread_mutex_unlock(&gate); break;
+            case 'N': pthread_mutex_lock(&gate); windowsReady = NO; leaveWindows(-1); pthread_mutex_unlock(&gate); break;
+            case 'R': pthread_mutex_lock(&gate); leaveWindows((uint16_t)number(v)); pthread_mutex_unlock(&gate); break;
+            case 'L': releaseAll(p); visited = NO; break;
             case 'E': {
+                pthread_mutex_lock(&gate);
+                leaveWindows(-1); // both sides crossed at the same moment: this one gives way
+                visited = YES;
+                pthread_mutex_unlock(&gate);
                 p->screen = findScreen();
                 p->iso = KBGetLayoutType(LMGetKbdType()) == kKeyboardISO;
                 id natural = [NSUserDefaults.standardUserDefaults objectForKey:@"com.apple.swipescrolldirection"];
@@ -335,8 +599,10 @@ static BOOL play(Player *p, Link *l, const uint8_t *d, int length) {
                 int y = movePointer(p, number(v), number(v + 2));
                 if (y >= 0) {
                     releaseAll(p);
-                    uint8_t back[] = {'R', y >> 8, y};
-                    if (!linkSend(l, back, 3)) return NO;
+                    visited = NO;
+                    uint8_t back[16] = {'R', y >> 8, y};
+                    memset(back + 3, ' ', 13);
+                    if (!sendNow(back, 16)) return NO;
                 }
                 break;
             } break;
@@ -349,7 +615,7 @@ static BOOL play(Player *p, Link *l, const uint8_t *d, int length) {
                 CGEventRef e = CGEventCreateScrollWheelEvent(p->source, kCGScrollEventUnitLine, 2, restV / 120, restH / 120);
                 restV %= 120;
                 restH %= 120;
-                if (e) { CGEventSetFlags(e, heldModifiers(p)); CGEventPost(kCGHIDEventTap, e); CFRelease(e); }
+                if (e) { CGEventSetIntegerValueField(e, kCGEventSourceUserData, MARK); CGEventSetFlags(e, heldModifiers(p)); CGEventPost(kCGHIDEventTap, e); CFRelease(e); }
                 break;
             } break;
             case 'K': if (p->inside) { int k = macKey(v[0] << 8 | v[1], p->iso); if (k >= 0) postKey(p, k, v[2] != 0, v[2] == 2); } break;
@@ -368,6 +634,9 @@ static void serve(int s, const uint8_t *key) {
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
     Link link;
     if (!linkOpen(&link, s, key, NO)) return;
+    pthread_mutex_lock(&sending);
+    live = &link;
+    pthread_mutex_unlock(&sending);
     Player p = {.source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState), .iso = YES};
     CGEventSourceSetLocalEventsSuppressionInterval(p.source, 0);
     uint8_t data[4096];
@@ -378,10 +647,22 @@ static void serve(int s, const uint8_t *key) {
         int n = linkReceive(&link, data);
         if (n < 0) { if (first && !refused) { printf("mouse: connection refused, wrong key?\n"); refused = YES; } break; }
         if (first) { printf("mouse: connected\n"); first = refused = NO; }
-        if (!play(&p, &link, data, n)) break;
+        pthread_mutex_lock(&gate);
+        lastHeard = milliseconds();
+        pthread_mutex_unlock(&gate);
+        if (!play(&p, data, n)) break;
         double now = CFAbsoluteTimeGetCurrent();
-        if (now - lastSent >= 0.4) { if (!linkSend(&link, (const uint8_t *)(AXIsProcessTrusted() ? "." : "N"), 1)) break; lastSent = now; }
+        if (now - lastSent >= 0.4) {
+            BOOL allowed = AXIsProcessTrusted();
+            if (!allowed) { pthread_mutex_lock(&gate); windowsReady = NO; leaveWindows(-1); pthread_mutex_unlock(&gate); }
+            if (!sendNow((const uint8_t *)(allowed ? ".               " : "N               "), 16)) break;
+            lastSent = now;
+        }
     }
+    disconnected();
+    pthread_mutex_lock(&sending);
+    live = NULL;
+    pthread_mutex_unlock(&sending);
     releaseAll(&p);
     CFRelease(p.source);
 }
@@ -419,12 +700,44 @@ void glideStart(NSString *keyPath) {
         ends[i] = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, signals[i], 0, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
         dispatch_source_set_event_handler(ends[i], ^{
             stopping = true;
+            glideLeave();
+            if (outbox) dispatch_sync(outbox, ^{}); // it may still have to switch Caps Lock back
             int s = active;
             if (s >= 0) { shutdown(s, SHUT_RDWR); usleep(800000); }
             exit(0);
         });
         dispatch_resume(ends[i]);
     }
+    outbox = dispatch_queue_create("evnia-mouse", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    waiting = [NSMutableData data];
+    // Without this, macOS ignores the mouse for a quarter of a second after the pointer was moved by a program.
+    CGEventSourceRef quiet = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState);
+    if (quiet) { CGEventSourceSetLocalEventsSuppressionInterval(quiet, 0); CFRelease(quiet); }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CGSetLocalEventsSuppressionInterval(0);
+#pragma clang diagnostic pop
+    CGEventMask mask = 0;
+    const CGEventType types[] = {kCGEventMouseMoved, kCGEventLeftMouseDragged, kCGEventRightMouseDragged, kCGEventOtherMouseDragged,
+        kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown, kCGEventLeftMouseUp, kCGEventRightMouseUp, kCGEventOtherMouseUp, kCGEventScrollWheel};
+    for (int i = 0; i < 11; i++) mask |= CGEventMaskBit(types[i]);
+    mouseTap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, onMouse, NULL);
+    if (mouseTap) {
+        CFRunLoopSourceRef s = CFMachPortCreateRunLoopSource(NULL, mouseTap, 0);
+        CFRunLoopAddSource(CFRunLoopGetMain(), s, kCFRunLoopCommonModes);
+        CFRelease(s);
+    } else printf("mouse: could not watch the mouse of this Mac\n");
+    // If Windows falls silent, the pointer comes back even without another movement.
+    static dispatch_source_t check;
+    check = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+    dispatch_source_set_timer(check, DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(check, ^{
+        pthread_mutex_lock(&gate);
+        if (remote && silent()) leaveWindows(-1);
+        if (remote && IsSecureEventInputEnabled()) { leaveWindows(-1); forgetReleased(); }
+        pthread_mutex_unlock(&gate);
+    });
+    dispatch_resume(check);
     pthread_t t;
     pthread_create(&t, NULL, run, (void *)CFBridgingRetain(keyPath));
     pthread_detach(t);

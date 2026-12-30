@@ -1,4 +1,4 @@
-# Checks the key sequences and the crash rules. Needs no monitor and sends nothing.
+# Checks the key sequences, the crash rules and the encrypted connection. Needs no monitor and sends nothing.
 $ErrorActionPreference = 'Stop'
 $source = Join-Path $PSScriptRoot '..\windows-nvidia'
 Add-Type -Path (Join-Path $source 'HotkeySequence.cs')
@@ -53,6 +53,75 @@ Test-Crash 'back again, then crash' 400 { param($t) , @((($t -le 60 -or ($t -ge 
 Test-Crash 'network gone for 25 s' 200 { param($t) , @((($t -le 60 -or $t -ge 85) -and (Test-Beat $t)), $false, ($t -lt 20)) } ''
 Test-Crash 'USB is here anyway' 300 { param($t) , @(($t -le 60 -and (Test-Beat $t)), $false, $true) } ''
 Test-Crash 'this computer slept' 200 { param($t) if ($t -gt 60 -and $t -lt 150) { $null } else { , @(($t -le 60 -and (Test-Beat $t)), $false, $false) } } ''
+
+# The encrypted connection between the two computers, here over the loopback address.
+Add-Type -ReferencedAssemblies System -TypeDefinition ([IO.File]::ReadAllText((Join-Path $source 'SecureLink.cs')) + @'
+public static class LinkTest
+{
+    // Sends one record each way. change: byte of the first record to change on the way, or -1. repeat: send it twice.
+    public static string Run(string clientKey, string serverKey, int change, bool repeat)
+    {
+        var listener = new TcpListener(System.Net.IPAddress.Loopback, 0); listener.Start();
+        using (var a = new TcpClient()) 
+        {
+            a.Connect((System.Net.IPEndPoint)listener.LocalEndpoint);
+            using (var b = listener.AcceptTcpClient())
+            {
+                listener.Stop();
+                a.ReceiveTimeout = b.ReceiveTimeout = 5000;
+                var wire = new Wire(a.GetStream(), change, repeat);
+                SecureLink server = null;
+                var other = new System.Threading.Thread(() => server = new SecureLink(b.GetStream(), Key(serverKey), false));
+                other.Start();
+                var client = new SecureLink(wire, Key(clientKey), true);
+                other.Join();
+                wire.Active = true;
+                client.Send(Encoding.ASCII.GetBytes("to the server"));
+                wire.Active = false;
+                try
+                {
+                    string result = Encoding.ASCII.GetString(server.Receive());
+                    if (repeat) server.Receive();
+                    server.Send(Encoding.ASCII.GetBytes("to the client"));
+                    return result + ", " + Encoding.ASCII.GetString(client.Receive()) + (wire.Readable ? ", readable" : "");
+                }
+                catch (IOException e) { return e.Message.StartsWith("Record refused") ? "refused" : e.Message; }
+            }
+        }
+    }
+
+    static byte[] Key(string text) { using (var h = SHA256.Create()) return h.ComputeHash(Encoding.ASCII.GetBytes(text)); }
+
+    sealed class Wire : Stream
+    {
+        readonly Stream inner; readonly int change; readonly bool repeat; public bool Active, Readable;
+        public Wire(Stream inner, int change, bool repeat) { this.inner = inner; this.change = change; this.repeat = repeat; }
+        public override int Read(byte[] b, int o, int c) { return inner.Read(b, o, c); }
+        public override void Write(byte[] b, int o, int c)
+        {
+            var copy = new byte[c]; Array.Copy(b, o, copy, 0, c);
+            if (Active && Encoding.ASCII.GetString(copy).Contains("server")) Readable = true;
+            if (Active && change >= 0) copy[change] ^= 1;
+            inner.Write(copy, 0, c);
+            if (Active && repeat) inner.Write(copy, 0, c);
+        }
+        public override void Flush() { }
+        public override bool CanRead { get { return true; } }
+        public override bool CanWrite { get { return true; } }
+        public override bool CanSeek { get { return false; } }
+        public override long Length { get { throw new NotSupportedException(); } }
+        public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+        public override long Seek(long o, SeekOrigin s) { throw new NotSupportedException(); }
+        public override void SetLength(long v) { throw new NotSupportedException(); }
+    }
+}
+'@)
+Confirm-Result 'link in both directions' ([LinkTest]::Run('a', 'a', -1, $false)) 'to the server, to the client'
+Confirm-Result 'link with a wrong key' ([LinkTest]::Run('a', 'b', -1, $false)) 'refused'
+Confirm-Result 'link with changed data' ([LinkTest]::Run('a', 'a', 5, $false)) 'refused'
+Confirm-Result 'link with a changed tag' ([LinkTest]::Run('a', 'a', 20, $false)) 'refused'
+Confirm-Result 'link with a repeated record' ([LinkTest]::Run('a', 'a', -1, $true)) 'refused'
+Confirm-Result 'new keys have 64 digits' ([SecureLink]::NewKey() -match '^[0-9a-f]{64}$') $true
 
 if ($script:failed) { "$($script:failed) failed"; exit 1 }
 'All passed'

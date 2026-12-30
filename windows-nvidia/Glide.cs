@@ -5,8 +5,9 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-// Moves the mouse over the middle of the split screen onto the Mac. Mouse and keyboard stay connected to this computer,
-// their input is sent to the Mac over an encrypted connection. Active only while the screen is split.
+// Moves the mouse over the middle of the split screen onto the Mac, and from there back again. Mouse and keyboard stay
+// connected to the computer they are on, their input is sent over an encrypted connection. If they are on the Mac, it is
+// the other way round and Replay plays their input here. Active only while the screen is split.
 public sealed class Glide
 {
     public const int Port = 52849;
@@ -31,14 +32,21 @@ public sealed class Glide
     int localButtons, remoteButtons; // bit masks
     int moveX, moveY, pushed; Point parked;
     bool remote; volatile bool splitScreen, ready; long lastHeard;
+    readonly Replay replay = new Replay(); // used only by the receiving thread
+    volatile bool visited;               // the Mac controls this computer
+    volatile bool ownInput;              // mouse or keyboard of this computer were used meanwhile
+    readonly Timer settle;
 
     public Glide(string[] hosts, byte[] key, Action<string> log)
     {
         this.hosts = hosts; this.key = key; this.log = log;
+        settle = new Timer(delegate { Settle(); }, null, 300, 300);
         var t = new Thread(Connect); t.IsBackground = true; t.Start();
     }
 
     public bool Remote { get { lock (gate) return remote; } }
+    public bool Visited { get { return visited; } }
+    public void OwnInput() { if (visited) ownInput = true; }
 
     // Called regularly by the worker thread.
     public void SetSplit(bool split) { splitScreen = split; if (!split) Leave(null); }
@@ -60,12 +68,13 @@ public sealed class Glide
                 wake.Set();
                 return true;
             }
-            if (!splitScreen || !ready || localButtons != 0) { pushed = 0; return false; }
             int right = GetSystemMetrics(0) - 1;
-            if (x < right) { pushed = 0; return false; }
+            if (x < right || !splitScreen) { pushed = 0; return false; }
             Point now; GetCursorPos(out now);
             pushed += Math.Max(0, x - Math.Max(now.X, right - 1));
-            if (pushed < Push || !FreeEdge(right, y) || ElevatedWindow()) return false;
+            if (pushed < Push) return false;
+            string obstacle = Obstacle() ?? (FreeEdge(right, y) ? null : "another display or a program keeps the pointer here");
+            if (obstacle != null) { pushed = 0; Refused(obstacle); return false; }
             Enter(y);
             return true;
         }
@@ -77,11 +86,39 @@ public sealed class Glide
         lock (gate)
         {
             if (remote) { LeaveLocked(null); return true; }
-            if (!splitScreen || !ready || localButtons != 0 || ElevatedWindow()) return false;
+            string obstacle = Obstacle();
+            if (obstacle != null) { Refused(obstacle); return false; }
             Point now; GetCursorPos(out now);
             Enter(now.Y);
             return true;
         }
+    }
+
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+
+    // Why the pointer cannot go to the Mac now, or null. Call with the lock held.
+    string Obstacle()
+    {
+        if (!splitScreen) return "the screen is not split";
+        if (!ready) return "the Mac is not connected or has no Accessibility permission";
+        if (visited) return "the Mac is controlling this computer";
+        if (localButtons != 0)
+        {
+            // A release can get lost, for example when USB is switched away or an administrator window comes to the front.
+            bool held = false;
+            foreach (int key in new[] { 1, 2, 4, 5, 6 }) held |= (GetAsyncKeyState(key) & 0x8000) != 0;
+            if (held) return "a mouse button is pressed";
+            localButtons = 0;
+        }
+        return ElevatedWindow() ? "a window with administrator rights is in front" : null;
+    }
+
+    string lastRefusal; long lastRefused;
+    void Refused(string why)
+    {
+        if (why == lastRefusal && Now() - lastRefused < 10000) return;
+        lastRefusal = why; lastRefused = Now();
+        ThreadPool.QueueUserWorkItem(delegate { log("Mouse: stays here, " + why); }); // the hook has to return fast
     }
 
     void Enter(int y)
@@ -195,7 +232,7 @@ public sealed class Glide
     static readonly bool selfElevated = Elevated(GetCurrentProcess());
 
     // Windows does not show this program the input for windows with administrator rights.
-    static bool ElevatedWindow()
+    internal static bool ElevatedWindow()
     {
         if (selfElevated) return false;
         uint id; IntPtr window = GetForegroundWindow();
@@ -203,6 +240,13 @@ public sealed class Glide
         IntPtr process = OpenProcess(0x1000, false, id);
         if (process == IntPtr.Zero) return true;
         try { return Elevated(process); } finally { CloseHandle(process); }
+    }
+
+    void Settle()
+    {
+        int[] keys; int buttons;
+        lock (gate) { keys = new int[localKeys.Count]; localKeys.CopyTo(keys); buttons = localButtons; }
+        replay.Settle(keys, buttons);
     }
 
     // Back to Windows. y: position on the Mac from 0 to 32767, or null to stay.
@@ -259,12 +303,13 @@ public sealed class Glide
             c.NoDelay = true;
             var s = c.GetStream(); s.WriteTimeout = 2000; s.ReadTimeout = 3000;
             var link = new SecureLink(s, key, true);
-            link.Send(System.Text.Encoding.ASCII.GetBytes("................"));
+            link.Send(System.Text.Encoding.ASCII.GetBytes("N               "));
             bool alive = true, heard = false; Exception ended = null;
             var reader = new Thread(delegate()
             {
                 try { while (alive) { byte[] got = link.Receive(); heard = true; Handle(got); } }
                 catch (Exception e) { ended = e; }
+                replay.ReleaseAll(); visited = false;
                 alive = false; ready = false; wake.Set();
             });
             reader.IsBackground = true; reader.Start();
@@ -282,7 +327,7 @@ public sealed class Glide
                         if (remote && Now() - lastHeard > SilentMs) LeaveLocked(null);
                         if (remote && Now() - lastLook > 300) { lastLook = Now(); if (ElevatedWindow()) LeaveLocked(null); }
                         FlushMove();
-                        if (queue.Count == 0 && Now() - lastSent >= BeatMs) queue.Add((byte)'.');
+                        if (queue.Count == 0 && Now() - lastSent >= BeatMs) queue.Add((byte)(splitScreen && !remote && !Replay.Blocked() ? 'S' : 'N'));
                         int count = Math.Min(queue.Count, 2048);
                         data = Whole(count); fast = remote;
                     }
@@ -291,7 +336,7 @@ public sealed class Glide
                         // Filled up, so that the length does not show whether it was a key or a movement.
                         int used = data.Length;
                         Array.Resize(ref data, (used + 15) / 16 * 16);
-                        for (int i = used; i < data.Length; i++) data[i] = (byte)'.';
+                        for (int i = used; i < data.Length; i++) data[i] = (byte)' ';
                         link.Send(data);
                         lastSent = Now();
                     }
@@ -304,7 +349,7 @@ public sealed class Glide
         }
     }
 
-    static int Size(byte type) { return type == 'M' || type == 'W' ? 5 : type == 'K' ? 4 : type == 'B' || type == 'E' ? 3 : 1; }
+    static int Size(byte type) { return type == 'M' || type == 'W' ? 5 : type == 'K' ? 4 : type == 'B' || type == 'E' || type == 'R' ? 3 : 1; }
 
     // Takes whole messages from the queue, up to the given number of bytes.
     byte[] Whole(int limit)
@@ -315,15 +360,42 @@ public sealed class Glide
         return data;
     }
 
-    void Handle(byte[] data)
+    static short Number(byte[] d, int at) { return (short)(d[at] << 8 | d[at + 1]); }
+
+    void Handle(byte[] d)
     {
-        for (int i = 0; i < data.Length; i++)
+        lock (gate) lastHeard = Now();
+        if (ownInput)
         {
-            char type = (char)data[i];
-            lock (gate) lastHeard = Now();
-            if (type == '.') { if (!ready) { ready = true; log("Mouse: connected, the pointer can move to the Mac in split screen"); } }
-            else if (type == 'N') { ready = false; Leave(null); } // the Mac has no permission (any more)
-            else if (type == 'R' && i + 2 < data.Length) { Leave(data[i + 1] << 8 | data[i + 2]); i += 2; }
+            // Mouse and keyboard have really moved here, for example with the monitor's menu.
+            ownInput = false;
+            if (visited) { replay.ReleaseAll(); visited = false; lock (gate) Add('N'); }
+        }
+        for (int i = 0; i < d.Length; i += Size(d[i]))
+        {
+            if (i + Size(d[i]) > d.Length) throw new IOException("Bad message");
+            switch ((char)d[i])
+            {
+                case ' ': break;
+                case '.': if (!ready) { ready = true; log("Mouse: connected, the pointer can change sides in split screen"); } break;
+                case 'N': ready = false; Leave(null); break; // the Mac has no permission (any more)
+                case 'R': Leave(d[i + 1] << 8 | d[i + 2]); break;
+                case 'E': if (splitScreen && !Remote && !Replay.Blocked()) { ownInput = false; replay.Enter(Number(d, i + 1)); visited = true; }
+                    else if (!Remote) lock (gate) Add('N'); // the Mac takes its pointer back
+                    break;
+                case 'L': replay.ReleaseAll(); visited = false; break;
+                case 'M':
+                    if (!replay.Inside) break;
+                    int height = replay.Move(Number(d, i + 1), Number(d, i + 3));
+                    if (height < 0) break;
+                    replay.ReleaseAll(); visited = false;
+                    lock (gate) Add('R', (short)height);
+                    break;
+                case 'B': if (replay.Inside && d[i + 1] < 5) replay.Button(d[i + 1], d[i + 2] != 0); break;
+                case 'W': if (replay.Inside) replay.Wheel(Number(d, i + 1), Number(d, i + 3)); break;
+                case 'K': if (replay.Inside) replay.Key(d[i + 1] << 8 | d[i + 2], d[i + 3] != 0); break;
+                default: throw new IOException("Unknown message");
+            }
         }
     }
 }

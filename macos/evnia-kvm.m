@@ -6,7 +6,8 @@
 //        --dry-run at the end only prints what would be sent
 // "listen" needs Accessibility permission. After pressing Scroll Lock twice:
 //   Enter     switch to the computer on "USB Up"; while the screen is split, only USB
-//   K or U, Enter  switch only USB
+//   U, Enter  switch only USB
+//   K, Enter  switch only mouse and keyboard: over the network if that is set up and the screen is split, else like U
 //   P, Enter  split the screen (PBP) or show one picture again
 // "watch" exchanges a sign of life with the Windows program and fetches USB and picture if that computer crashes.
 // Keys are only compared with these sequences, never stored or logged.
@@ -158,7 +159,7 @@ static BOOL writeLayout(IOAVServiceRef av, int mode, int input) {
 // The same input has another number when it is the second picture.
 static int asSecond(int input) { return input == 0x11 || input == 0x12 ? input + 0x10 : input + 0x20; }
 
-typedef enum { None, ToUsbUp, ToUsbC, UsbOnly, Split } Action;
+typedef enum { None, ToUsbUp, ToUsbC, UsbOnly, Split, Input } Action;
 
 static BOOL perform(IOAVServiceRef av, Action action, int *wantMode, int *wantInput, int *wantKvm) {
     int kvm = *wantKvm = readKvm(av), mode = get(av, MODE, 1, NULL);
@@ -460,6 +461,8 @@ static int watch(int port) {
 }
 
 void glideStart(NSString *keyPath);
+BOOL glideKey(CGEventType type, CGEventRef e), glideToggle(void), glideRemote(void);
+void glideLeave(void), glideReset(void);
 
 static CFMachPortRef tap;
 static dispatch_queue_t worker;
@@ -497,7 +500,7 @@ static BOOL handleKey(int key, BOOL down, BOOL repeat, double now, Action *fired
     }
     BOOL hit = inTime && enter;
     if (hit) {
-        *fired = letter == KEY_K || letter == KEY_U ? UsbOnly : letter == KEY_P ? Split : ToUsbUp;
+        *fired = letter == KEY_K ? Input : letter == KEY_U ? UsbOnly : letter == KEY_P ? Split : ToUsbUp;
         hideEnterUp = YES;
     }
     taps = 0;
@@ -505,28 +508,42 @@ static BOOL handleKey(int key, BOOL down, BOOL repeat, double now, Action *fired
     return hit;
 }
 
+static void perform_command(NSString *command) {
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSBundle.mainBundle.executableURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"evnia-kvm-do"];
+    task.arguments = @[command, inputName];
+    NSError *error = nil;
+    BOOL started = [task launchAndReturnError:&error];
+    if (started) [task waitUntilExit];
+    NSString *when = [NSDate.date descriptionWithLocale:NSLocale.currentLocale];
+    NSString *result = !started ? error.localizedDescription : task.terminationStatus == 0 ? @"done" : @"failed";
+    printf("%s %s: %s\n", when.UTF8String, command.UTF8String, result.UTF8String);
+}
+
 static CGEventRef onKey(CGEventTapProxy proxy, CGEventType type, CGEventRef e, void *ctx) {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        glideReset();
         CGEventTapEnable(tap, true);
         return e;
     }
-    Action action;
-    BOOL hide = handleKey((int)CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode), type == kCGEventKeyDown,
+    if (CGEventGetIntegerValueField(e, kCGEventSourceUserData) == 0x45564E49) return e; // played by glide.m
+    Action action = None;
+    BOOL hide = type != kCGEventFlagsChanged && handleKey((int)CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode), type == kCGEventKeyDown,
                           CGEventGetIntegerValueField(e, kCGKeyboardEventAutorepeat) != 0, CFAbsoluteTimeGetCurrent(), &action);
+    // Mouse and keyboard may only be visiting Windows over the network. If one picture is wanted then, Windows keeps it, and
+    // the devices follow for real, because the network works only in split screen.
+    BOOL visiting = action != None && glideRemote();
+    if (action == Input) action = glideToggle() ? None : UsbOnly;
+    if (action != None) glideLeave();
+    if (action != None && action == Split && visiting) dispatch_async(worker, ^{ @autoreleasepool { perform_command(@"usbup"); } });
     if (action != None) dispatch_async(worker, ^{
         @autoreleasepool {
             NSString *command = action == Split ? @"split" : action == UsbOnly ? @"usb" : @"usbup";
-            NSTask *task = [NSTask new];
-            task.executableURL = [NSBundle.mainBundle.executableURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"evnia-kvm-do"];
-            task.arguments = @[command, inputName];
-            NSError *error = nil;
-            BOOL started = [task launchAndReturnError:&error];
-            if (started) [task waitUntilExit];
-            NSString *when = [NSDate.date descriptionWithLocale:NSLocale.currentLocale];
-            NSString *result = !started ? error.localizedDescription : task.terminationStatus == 0 ? @"done" : @"failed";
-            printf("%s %s: %s\n", when.UTF8String, command.UTF8String, result.UTF8String);
+            perform_command(command);
         }
     });
+    int code = (int)CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode);
+    if (!hide && code != KEY_SCROLL) hide = glideKey(type, e);
     return hide ? NULL : e;
 }
 
@@ -539,11 +556,11 @@ static int listenForKeys(void) {
         while (!AXIsProcessTrusted()) sleep(3);
     }
     tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
-                           CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp), onKey, NULL);
+                           CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) | CGEventMaskBit(kCGEventFlagsChanged), onKey, NULL);
     if (!tap) { fprintf(stderr, "Could not create the keyboard event tap\n"); return 1; }
     CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(NULL, tap, 0);
     CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
-    printf("Waiting for Scroll Lock, Scroll Lock, then Enter, K Enter or P Enter\n");
+    printf("Waiting for Scroll Lock, Scroll Lock, then Enter, K Enter, U Enter or P Enter\n");
     glideStart([NSBundle.mainBundle.executableURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"evnia-mouse.key"].path);
     CFRunLoopRun();
     return 0;
