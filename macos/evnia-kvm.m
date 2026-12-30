@@ -177,6 +177,13 @@ static BOOL perform(IOAVServiceRef av, Action action, int *wantMode, int *wantIn
     return set(av, INPUT, 1, usbUp ? usbUpInput : INPUT_USB_C);
 }
 
+// A closed Mac turns its display off when the monitor drops it for a moment, and then sends no picture.
+// Declaring user activity turns it on again. Repeated, because the connection takes a few seconds to come back.
+static void wakeDisplay(void) {
+    static IOPMAssertionID activity;
+    IOPMAssertionDeclareUserActivity(CFSTR("evnia-kvm shows this Mac"), kIOPMUserActiveLocal, &activity);
+}
+
 // While it rearranges the screen, the monitor can miss the input that was sent with the mode.
 // So look at the result and send what is missing, at most twice.
 // If USB was switched meanwhile, the user has moved on: then leave everything as it is.
@@ -236,7 +243,10 @@ static BOOL run(Action action) {
     int mode = -1, input = -1, kvm = -1;
     BOOL ok = perform(av, action, &mode, &input, &kvm);
     CFRelease(av);
-    if (ok && action == Split && !dry) ok = ensureLayout(mode, input, kvm);
+    if (ok && action == Split && !dry) {
+        ok = ensureLayout(mode, input, kvm);
+        if (mode == MODE_PBP || (input & 0xFF) == INPUT_USB_C) for (int i = 0; i < 3; i++) { wakeDisplay(); usleep(1500000); }
+    }
     return ok;
 }
 
@@ -358,7 +368,8 @@ static BOOL isSilence(int error) {
     return error == ETIMEDOUT || error == EHOSTUNREACH || error == EHOSTDOWN || error == ENETUNREACH || error == ENETDOWN || error == EADDRNOTAVAIL;
 }
 
-// Only the Windows program connects. Both sides send one byte every few seconds, and "X" as a goodbye.
+// Only the Windows program connects. Both sides send one byte every few seconds, "X" as a goodbye,
+// and Windows sends "W" to turn this display on.
 static int watch(int port) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     signal(SIGPIPE, SIG_IGN);
@@ -380,7 +391,8 @@ static int watch(int port) {
     Watchdog dog = {0};
     int peer = -1, guest = -1, greeted = 0; // a guest becomes the peer once it has sent the greeting
     long long lastSent = 0, guestSince = 0, lastTick = 0, lastCheck = 0;
-    int failures = 0, sendError = 0;
+    int failures = 0, sendError = 0, wakes = 0;
+    long long lastWake = 0;
     char hello[sizeof greeting];
     BOOL contact = NO, closed = NO;
     while (YES) @autoreleasepool {
@@ -403,6 +415,7 @@ static int watch(int port) {
             int error = n < 0 ? errno : 0;
             // The last event counts: something received clears an earlier goodbye.
             BOOL goodbye = n > 0 && memchr(buffer, 'X', n);
+            if (n > 0 && memchr(buffer, 'W', n)) { say("turning the display on"); wakes = 3; lastWake = 0; }
             if (n > 0 && !goodbye) { contact = YES; closed = NO; }
             else if (goodbye || n == 0 || (error != EAGAIN && error != EINTR) || sendError) {
                 if (sendError) error = sendError;
@@ -429,6 +442,7 @@ static int watch(int port) {
             if (send(peer, ".", 1, 0) < 0 && errno != EAGAIN && errno != EINTR) sendError = errno;
             lastSent = now;
         }
+        if (wakes && now - lastWake >= 1500) { wakeDisplay(); wakes--; lastWake = now; }
         if (now - lastTick < 1000) continue;
         lastTick = now;
         if (asleep && sleepIsPrevented()) asleep = false; // still running, so this is no real sleep

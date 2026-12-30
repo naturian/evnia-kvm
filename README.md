@@ -90,14 +90,14 @@ Whoever switches to a crashed computer has no working keyboard to switch back. F
 - The computers have to have been in contact once before. Without its own network, a computer does nothing.
 - If the computer you work on loses its network for more than 30 seconds, the other one takes over. Switch back with the keys.
 
-The Mac is set up for this by `install.sh`. On Windows, start `EvniaKvm.exe --watch <name or address of the Mac>`. The Mac listens on TCP port 52848. Only signs of life are exchanged, without encryption or password, so use it only in a trusted network.
+The Mac is set up for this by `install.sh`. On Windows, start `EvniaKvm.exe --watch <name or address of the Mac>`. The Mac listens on TCP port 52848. They exchange signs of life, and Windows asks the Mac to turn its display on after a switch. There is no encryption or password, so use it only in a trusted network.
 
 ## Good to know
 
 - **Keyboard access:** To recognise the sequence, the tool sees all key presses. It only compares them with the sequence and never stores, logs or sends them. Security software may still flag this. On a work computer, ask your IT department first.
 - **"Auto" is off afterwards:** The KVM stays on the port that was set last. You can choose "Auto" again in the monitor menu under Setup > USB Setting > KVM.
 - **USB missing on the PC after a switch ("Unknown USB Device", Code 43):** We saw this several times, mostly when the hub came back from a sleeping Mac. It has not happened again since we disabled the USB drivers named below, but that was only tested briefly. To recover, wake the other computer, switch to it and back again. If that does not help, restart the PC.
-- **Closed MacBooks fall asleep** as soon as they lose the picture, for example when you leave the split screen. On AC power, running `caffeinate -s` on the Mac kept it awake in our tests.
+- **Closed MacBooks fall asleep** as soon as they lose the picture, for example when you leave the split screen. On AC power, running `caffeinate -s` on the Mac kept it awake in our tests. Its display still turns off when the monitor drops it for a moment, which also happens when the screen is split, and its half then shows "no input". With `--watch` set up, the Mac turns its display on again by itself. Otherwise press a key on it.
 - **USB capture and forwarding tools:** USBPcap, usbipd-win, VirtualBox and similar tools hook into the Windows USB drivers. If USB causes trouble, disable or remove them first. On our PC, Windows once stopped noticing any USB change until it was restarted, right after VirtualBox had taken over a USB device. With these drivers disabled, seven automatic round trips in a row worked, including one from a sleeping Mac. This is a strong hint, not proof.
 - **Close Evnia Precision Center:** It talks to the monitor on the same channel, and the replies get mixed. The tool then sends nothing rather than something wrong.
 - **Split screen:** Each half is 2560 x 1440. Windows may move your windows when the resolution changes. If a half stays black, turn the split screen off and on again. Windows normally turns the display off without input. While the screen is split and USB is on the other computer, the program prevents that.

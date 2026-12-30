@@ -5,12 +5,13 @@ using System.Text;
 using System.Threading;
 
 // Keeps a connection to "evnia-kvm-do watch" on the Mac. Both sides send one byte every few seconds,
-// and another one as a goodbye. Nothing else is exchanged.
+// another one as a goodbye,
+// and Windows asks the Mac to turn its display on. Nothing else is exchanged.
 public sealed class Peer
 {
     public const int Port = 52848;
     const string Greeting = "EVNIA-KVM 1\n";
-    const byte Beat = (byte)'.', Goodbye = (byte)'X';
+    const byte Beat = (byte)'.', Goodbye = (byte)'X', WakeDisplay = (byte)'W';
     const int BeatMs = 3000, SilentMs = 30000;
     readonly string[] hosts; readonly Action<string> log;
     int contact, closed, networkLost; volatile bool paused; volatile TcpClient current;
@@ -37,6 +38,13 @@ public sealed class Peer
         try { c.Client.Send(new[] { Goodbye }); c.Client.Shutdown(SocketShutdown.Send); } catch (Exception) { }
     }
     public void Resume() { paused = false; }
+
+    // A closed Mac turns its display off when the monitor drops it for a moment, and then sends no picture.
+    public void WakeOtherDisplay()
+    {
+        var c = current;
+        if (c != null && !paused) try { c.Client.Send(new[] { WakeDisplay }); } catch (Exception) { }
+    }
 
     void Run()
     {

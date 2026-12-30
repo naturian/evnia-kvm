@@ -24,6 +24,7 @@ static class Program
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
 
     static bool dry, resent;
+    static Peer peer;
     static int wantMode, wantKvm, wantInput; // the wanted value of Input; only its low byte counts with one picture
     static DateTime traceUntil;
     static readonly string LogFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "evnia-kvm.log");
@@ -190,7 +191,6 @@ static class Program
         mouse_event(1, -1, 0, 0, UIntPtr.Zero);
     }
 
-    static Peer peer;
     static readonly Watchdog watchdog = new Watchdog();
 
     static long lastWatch, pausedSince, lastLook;
@@ -252,7 +252,12 @@ static class Program
             Log("After change: input=" + input.ToString("X4") + " mode=" + mode.ToString("X3") + " KVM=" + kvm);
             if (kvm != wantKvm) { traceUntil = DateTime.MinValue; return; }
             bool inputOk = wantMode == ModeOff ? (input & 0xFF) == (wantInput & 0xFF) : input == wantInput;
-            if ((inputOk && mode == wantMode) || resent) { traceUntil = DateTime.MinValue; return; }
+            if ((inputOk && mode == wantMode) || resent)
+            {
+                traceUntil = DateTime.MinValue;
+                if (peer != null && (mode == ModePbp || (input & 0xFF) == InputUsbC)) peer.WakeOtherDisplay();
+                return;
+            }
             resent = true;
             Log("Not as wanted, sending once more");
             if (mode != wantMode || wantMode != ModeOff) WriteLayout(m, wantMode, wantInput);
