@@ -110,6 +110,13 @@ static class Program
                 {
                     // Main picture: the computer on "USB Up", second picture: USB-C. USB stays where it is.
                     int both = usbUpInput | AsSecond(InputUsbC) << 8;
+                    if ((m.Value(Input) & 0xFF) != usbUpInput)
+                    {
+                        // Splitting while USB-C fills the screen can leave this half black, so show the main picture first.
+                        Write(m, both, Input, "Input");
+                        Write(m, ApplyValue, Apply, "Apply");
+                        if (!dry) { Thread.Sleep(2500); m = EvniaDdc.Open(); }
+                    }
                     WriteLayout(m, ModePbp, both);
                     Expect(ModePbp, both, kvm);
                 }
@@ -131,6 +138,106 @@ static class Program
             Expect(ModeOff, input, toUsbC ? KvmUsbC : KvmUsbUp);
         }
         catch (Exception e) { Log("Error: " + e.Message); System.Media.SystemSounds.Hand.Play(); }
+    }
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Get_Device_ID_List_SizeW(out int length, string filter, uint flags);
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Get_Device_ID_ListW(string filter, char[] buffer, int length, uint flags);
+
+    // The Ambiglow controller sits behind the monitor's hub, so it is present exactly where USB is.
+    static bool UsbHere()
+    {
+        const uint presentUsb = 0x101; // CM_GETIDLIST_FILTER_PRESENT | CM_GETIDLIST_FILTER_ENUMERATOR
+        int length;
+        if (CM_Get_Device_ID_List_SizeW(out length, "USB", presentUsb) != 0 || length == 0) return true; // unknown: do nothing
+        var buffer = new char[length];
+        if (CM_Get_Device_ID_ListW("USB", buffer, length, presentUsb) != 0) return true;
+        return new string(buffer).IndexOf(@"USB\VID_0CF2&PID_B201", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct DisplayMode
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Device;
+        public ushort SpecVersion, DriverVersion, Size, DriverExtra;
+        public uint Fields;
+        public int X, Y;
+        public uint Orientation, FixedOutput;
+        public short Color, Duplex, YResolution, TTOption, Collate;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Form;
+        public ushort LogPixels;
+        public uint Bits, Width, Height, Flags, Frequency, IcmMethod, IcmIntent, Media, Dither, Reserved1, Reserved2, PanningWidth, PanningHeight;
+    }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int mode, ref DisplayMode result);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extra);
+    [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint state);
+    static bool keepingAwake;
+
+    // Windows turns the display off without input. In split screen that makes this half black while somebody works on the
+    // other one. So keep it on as long as the screen is split and USB is away. Must always run on the same thread.
+    static void KeepHalfVisible()
+    {
+        const uint continuous = 0x80000000, displayRequired = 2;
+        var mode = new DisplayMode(); mode.Size = (ushort)Marshal.SizeOf(typeof(DisplayMode));
+        // In split screen the monitor offers only 2560 x 1440. This check needs no monitor access.
+        bool split = EnumDisplaySettingsW(null, -1, ref mode) && mode.Width == 2560 && mode.Height == 1440;
+        bool wanted = split && !UsbHere();
+        if (wanted == keepingAwake) return;
+        keepingAwake = wanted;
+        SetThreadExecutionState(wanted ? continuous | displayRequired : continuous);
+        if (!wanted) return;
+        // The display may be off already, and only input turns it on again.
+        mouse_event(1, 1, 0, 0, UIntPtr.Zero);
+        mouse_event(1, -1, 0, 0, UIntPtr.Zero);
+    }
+
+    static Peer peer;
+    static readonly Watchdog watchdog = new Watchdog();
+
+    static long lastWatch, pausedSince, lastLook;
+    static bool lookedHere = true;
+
+    // Windows can miss that the hub was switched away and keep showing the devices. That is good enough while the other
+    // computer answers. Once it is silent, ask the monitor instead.
+    static bool UsbReallyHere(long now)
+    {
+        long silence = watchdog.Silence(now);
+        if (silence == 0) { lastLook = 0; return lookedHere = UsbHere(); }
+        if (lastLook != 0 && now - lastLook < (silence < 120000 ? 5000 : 30000)) return lookedHere;
+        lastLook = now;
+        try { lookedHere = ReadKvm(EvniaDdc.Open()) != KvmUsbC; } catch (InvalidOperationException) { }
+        return lookedHere;
+    }
+    static int failures;
+
+    static void Watch()
+    {
+        if (peer == null) return;
+        long now = System.Diagnostics.Stopwatch.GetTimestamp() / (System.Diagnostics.Stopwatch.Frequency / 1000);
+        // Windows does not report every wake-up, but a gap shows it. A shutdown can also be cancelled.
+        if (!peer.Paused) pausedSince = now;
+        else if ((lastWatch != 0 && now - lastWatch > 15000) || now - pausedSince > 120000) peer.Resume();
+        lastWatch = now;
+        if (peer.Paused) return;
+        bool contact = peer.TakeContact();
+        if (contact) failures = 0;
+        if (peer.TakeNetworkLost() && watchdog.Counting(now)) watchdog.Restart(now);
+        if (!watchdog.Tick(now, contact, peer.TakeClosed(), UsbReallyHere(now))) return;
+        if (!Peer.OwnNetworkWorks()) { watchdog.Undo(now); return; }
+        try
+        {
+            var m = EvniaDdc.Open();
+            if (ReadKvm(m) != KvmUsbC) return; // USB is assigned to this computer already
+            Log("Other computer has been silent for 30 s, fetching USB and picture");
+            int mode = m.Value(Mode), input = usbUpInput;
+            if (mode == ModeOff) Expect(ModeOff, input, KvmUsbUp); // lets Trace() repeat a picture change that got lost
+            SetKvm(m, KvmUsbUp);
+            if (mode == ModeOff) Write(m, input, Input, "Input");
+        }
+        catch (Exception e)
+        {
+            Log("Fetching back failed: " + e.Message);
+            if (++failures < 5) watchdog.Undo(now);
+        }
     }
 
     // After a change of the picture: check that it arrived, and send it once more if not.
@@ -176,7 +283,7 @@ static class Program
     {
         while (true)
         {
-            try { if (pressed.WaitOne(2000)) Run(requested); else Trace(); }
+            try { if (pressed.WaitOne(2000)) Run(requested); else { Trace(); Watch(); KeepHalfVisible(); } }
             catch (Exception e) { Log("Worker: " + e.Message); }
         }
     }
@@ -206,6 +313,17 @@ static class Program
             if (!first) return 2;
             if (SetWindowsHookExW(13, hook, GetModuleHandleW(null), 0) == IntPtr.Zero)
             { Log("Keyboard hook failed: " + Marshal.GetLastWin32Error()); return 3; }
+            int p = Array.IndexOf(args, "--watch");
+            if (p >= 0 && p + 1 < args.Length)
+            {
+                peer = new Peer(args[p + 1].Split(','), Log);
+                Microsoft.Win32.SystemEvents.PowerModeChanged += delegate(object o, Microsoft.Win32.PowerModeChangedEventArgs e)
+                {
+                    if (e.Mode == Microsoft.Win32.PowerModes.Suspend) peer.Pause();
+                    if (e.Mode == Microsoft.Win32.PowerModes.Resume) peer.Resume();
+                };
+                Microsoft.Win32.SystemEvents.SessionEnding += delegate { peer.Pause(); };
+            }
             var t = new Thread(Work); t.IsBackground = true; t.Start();
             Log("Started, waiting for Scroll Lock, Scroll Lock, then Enter, K Enter or P Enter");
             Application.Run();

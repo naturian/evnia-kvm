@@ -1,19 +1,27 @@
 // Evnia 49M2C8900 on USB-C, Apple Silicon. Switches USB (KVM) first, then the picture.
 // Build: clang -fobjc-arc -framework Foundation -framework IOKit -framework CoreDisplay \
 //        -framework ApplicationServices evnia-kvm.m -o evnia-kvm
-// Use:   ./evnia-kvm status | usbup [input] | usbc | usb [input] | split [input] | listen [input]
+// Use:   ./evnia-kvm status | usbup [input] | usbc | usb [input] | split [input] | listen [input] | watch
 //        input = dp, hdmi1 or hdmi2: the video input of the computer on "USB Up", default dp
 //        --dry-run at the end only prints what would be sent
 // "listen" needs Accessibility permission. After pressing Scroll Lock twice:
 //   Enter     switch to the computer on "USB Up"; while the screen is split, only USB
 //   K, Enter  switch only USB
 //   P, Enter  split the screen (PBP) or show one picture again
+// "watch" exchanges a sign of life with the Windows program and fetches USB and picture if that computer crashes.
 // Keys are only compared with these sequences, never stored or logged.
 // "listen" itself never talks to the monitor. It starts "evnia-kvm-do", a copy of this program in the same folder.
 // That copy can be updated without granting the Accessibility permission again.
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <IOKit/IOMessage.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <stdatomic.h>
+#include <sys/socket.h>
 
 typedef CFTypeRef IOAVServiceRef;
 extern IOAVServiceRef IOAVServiceCreateWithService(CFAllocatorRef, io_service_t);
@@ -24,7 +32,7 @@ extern IOReturn IOAVServiceWriteI2C(IOAVServiceRef, uint32_t chip, uint32_t offs
 static const uint8_t KVM[] = {0xE2, 0xA0, 0x15}, INPUT[] = {0x60};
 // Order, values and pauses for PBP follow Philips' own program, as documented by the project "mando".
 static const uint8_t MODE[] = {0xA5}, SIZE_PLACE[] = {0xEC}, APPLY[] = {0xA4};
-enum { KVM_USB_C = 1, KVM_USB_UP = 2, INPUT_USB_C = 0x15, MODE_OFF = 0, MODE_PBP = 0x200 };
+enum { KVM_AUTO = 0, KVM_USB_C = 1, KVM_USB_UP = 2, INPUT_USB_C = 0x15, MODE_OFF = 0, MODE_PBP = 0x200 };
 static BOOL dry;
 static uint8_t usbUpInput = 0x0F; // DisplayPort; HDMI 1 = 11, HDMI 2 = 12
 
@@ -201,14 +209,240 @@ static BOOL ensureLayout(int mode, int input, int kvm) {
     return NO;
 }
 
+// If the screen is split while USB-C fills it, the DisplayPort half can stay black.
+// It works when the main picture is shown first and the screen is split after that.
+static IOAVServiceRef showMainPictureFirst(IOAVServiceRef av) {
+    int mode = get(av, MODE, 1, NULL), input = get(av, INPUT, 1, NULL);
+    if (mode != MODE_OFF || input < 0 || (input & 0xFF) == usbUpInput) return av;
+    set(av, INPUT, 1, usbUpInput | asSecond(INPUT_USB_C) << 8);
+    set(av, APPLY, 1, 0xFFFF);
+    if (dry) return av;
+    CFRelease(av);
+    // The Mac may lose the monitor for a moment.
+    for (int i = 0; i < 8; i++) {
+        usleep(i ? 1000000 : 2500000);
+        av = findEvnia();
+        if (!av) continue;
+        if (get(av, INPUT, 1, NULL) >= 0) return av;
+        CFRelease(av);
+    }
+    return NULL;
+}
+
 static BOOL run(Action action) {
     IOAVServiceRef av = findEvnia();
+    if (av && action == Split) av = showMainPictureFirst(av);
     if (!av) { fprintf(stderr, "Evnia not found\n"); return NO; }
     int mode = -1, input = -1, kvm = -1;
     BOOL ok = perform(av, action, &mode, &input, &kvm);
     CFRelease(av);
     if (ok && action == Split && !dry) ok = ensureLayout(mode, input, kvm);
     return ok;
+}
+
+// Decides when to fetch USB and picture back. Same rules as Watchdog.cs: a crash is silence, a computer that
+// shuts down or restarts closes the connection first.
+enum { LIMIT_MS = 30000, SLEPT_MS = 15000 };
+// "polite": the other computer signed off, or was not heard since this program started or this Mac slept.
+// Only a new contact arms the watchdog again.
+typedef struct { long long lastTick, quietSince, awaySince; BOOL started, polite, done, pardon; } Watchdog;
+
+static void watchdogRestart(Watchdog *w, long long now) { w->quietSince = now; if (w->awaySince >= 0) w->awaySince = now; }
+
+// Worth checking the own network now: the other computer has been quiet for a while and would soon count as crashed.
+static BOOL watchdogCounting(Watchdog *w, long long now) {
+    return w->started && w->awaySince >= 0 && !w->polite && !w->done && now - w->quietSince > 5000;
+}
+
+static BOOL watchdogTick(Watchdog *w, long long now, BOOL contact, BOOL closed, BOOL usbHere) {
+    if (!w->started) { w->started = w->polite = YES; w->awaySince = -1; w->lastTick = w->quietSince = now; }
+    if (now - w->lastTick > SLEPT_MS) { watchdogRestart(w, now); w->polite = YES; }
+    w->lastTick = now;
+    if (contact) { w->quietSince = now; w->polite = w->pardon = w->done = NO; }
+    if (closed) w->polite = YES;
+    if (usbHere) { w->awaySince = -1; w->done = NO; return NO; }
+    if (w->awaySince < 0) { w->awaySince = now; w->done = w->pardon; }
+    if (w->polite || w->done || now - MAX(w->quietSince, w->awaySince) < LIMIT_MS) return NO;
+    // Only once: whoever switches to a silent computer again (for example to log in) may stay there.
+    w->done = w->pardon = YES;
+    return YES;
+}
+
+static void watchdogUndo(Watchdog *w, long long now) { w->done = w->pardon = NO; watchdogRestart(w, now); }
+
+// The Ambiglow controller sits behind the monitor's hub, so it is present exactly where USB is.
+static BOOL usbHere(void) {
+    CFMutableDictionaryRef match = IOServiceMatching("IOUSBHostDevice");
+    CFDictionarySetValue(match, CFSTR("idVendor"), (__bridge CFNumberRef)@0x0CF2);
+    CFDictionarySetValue(match, CFSTR("idProduct"), (__bridge CFNumberRef)@0xB201);
+    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, match);
+    if (!s) return NO;
+    IOObjectRelease(s);
+    return YES;
+}
+
+// Without its own network this Mac cannot tell whether the other computer has crashed.
+static BOOL ownNetworkWorks(void) {
+    return system("for g in $(/usr/sbin/netstat -rn -f inet | /usr/bin/awk '$1==\"default\" && $2 ~ /^[0-9]+[.]/ {print $2}'); do "
+                  "/sbin/ping -c1 -t1 $g >/dev/null 2>&1 && exit 0; done; exit 1") == 0;
+}
+
+// The list of devices can be outdated right after a switch. That is good enough while the other computer answers.
+// Once it is silent, ask the monitor instead.
+static BOOL usbReallyHere(Watchdog *w, long long now) {
+    static long long lastLook;
+    static BOOL here = YES;
+    long long silence = !w->started || w->polite ? 0 : now - w->quietSince;
+    if (silence <= 5000) { lastLook = 0; return here = usbHere(); }
+    if (lastLook && now - lastLook < (silence < 120000 ? 5000 : 30000)) return here;
+    lastLook = now;
+    IOAVServiceRef av = findEvnia();
+    int kvm = av ? readKvm(av) : -1;
+    if (av) CFRelease(av);
+    if (kvm >= 0) here = kvm != KVM_USB_UP;
+    return here;
+}
+
+static void say(const char *text) {
+    NSString *when = [NSDate.date descriptionWithLocale:NSLocale.currentLocale];
+    printf("%s watch: %s\n", when.UTF8String, text);
+}
+
+static BOOL fetchBack(void) {
+    IOAVServiceRef av = findEvnia();
+    if (!av) { say("other computer is silent, but the Evnia is not connected"); return NO; }
+    int before = readKvm(av), mode = -1, input = -1, kvm = -1;
+    BOOL ok = before == KVM_AUTO || before == KVM_USB_C; // not assigned to the other computer
+    if (before == KVM_USB_UP) {
+        say("other computer has been silent for 30 s, fetching USB and picture");
+        ok = perform(av, ToUsbC, &mode, &input, &kvm);
+        // USB may have moved although the picture did not: then only the input is missing.
+        if (!ok && readKvm(av) == KVM_USB_C) ok = set(av, INPUT, 1, INPUT_USB_C);
+    }
+    if (!ok) say("fetching back failed");
+    CFRelease(av);
+    return ok;
+}
+
+// Before this Mac sleeps it says goodbye ("X") and closes the connection, so that the other computer does not mistake that for a crash.
+static atomic_int livePeer = -1;
+static atomic_bool asleep;
+static io_connect_t powerPort;
+
+// With "caffeinate -s" a closed Mac only dims to a dark wake: macOS announces sleep, but everything keeps running.
+static BOOL sleepIsPrevented(void) {
+    CFDictionaryRef levels = NULL;
+    if (IOPMCopyAssertionsStatus(&levels) != kIOReturnSuccess || !levels) return NO;
+    NSDictionary *d = (__bridge_transfer NSDictionary *)levels;
+    return [d[@"PreventSystemSleep"] intValue] > 0;
+}
+
+static void onPower(void *context, io_service_t service, natural_t message, void *argument) {
+    if (message == kIOMessageSystemWillSleep && !sleepIsPrevented()) {
+        asleep = true;
+        int s = livePeer;
+        if (s >= 0) { send(s, "X", 1, 0); shutdown(s, SHUT_WR); }
+    }
+    if (message == kIOMessageSystemHasPoweredOn) asleep = false;
+    if (message == kIOMessageSystemWillSleep || message == kIOMessageCanSystemSleep) IOAllowPowerChange(powerPort, (long)argument);
+}
+
+static void onTerminate(int signal) {
+    int s = livePeer;
+    if (s >= 0) send(s, "X", 1, 0);
+    _exit(0);
+}
+
+// These errors mean that nobody answered. All others come from a running computer and count as a goodbye.
+static BOOL isSilence(int error) {
+    return error == ETIMEDOUT || error == EHOSTUNREACH || error == EHOSTDOWN || error == ENETUNREACH || error == ENETDOWN || error == EADDRNOTAVAIL;
+}
+
+// Only the Windows program connects. Both sides send one byte every few seconds, and "X" as a goodbye.
+static int watch(int port) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGTERM, onTerminate);
+    signal(SIGINT, onTerminate);
+    static const char greeting[] = "EVNIA-KVM 1\n";
+    const int size = sizeof greeting - 1;
+    int server = socket(AF_INET6, SOCK_STREAM, 0), on = 1, off = 0;
+    setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    setsockopt(server, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);
+    struct sockaddr_in6 address = {.sin6_len = sizeof address, .sin6_family = AF_INET6, .sin6_port = htons(port), .sin6_addr = in6addr_any};
+    if (server < 0 || bind(server, (struct sockaddr *)&address, sizeof address) || listen(server, 4)) { perror("watch"); return 1; }
+    IONotificationPortRef powerNotifications = NULL;
+    io_object_t notifier;
+    powerPort = IORegisterForSystemPower(NULL, &powerNotifications, onPower, &notifier);
+    if (powerPort) IONotificationPortSetDispatchQueue(powerNotifications, dispatch_queue_create("power", DISPATCH_QUEUE_SERIAL));
+    say("waiting for the other computer");
+
+    Watchdog dog = {0};
+    int peer = -1, guest = -1, greeted = 0; // a guest becomes the peer once it has sent the greeting
+    long long lastSent = 0, guestSince = 0, lastTick = 0, lastCheck = 0;
+    int failures = 0, sendError = 0;
+    char hello[sizeof greeting];
+    BOOL contact = NO, closed = NO;
+    while (YES) @autoreleasepool {
+        struct pollfd fds[] = {{server, POLLIN}, {peer, POLLIN}, {guest, POLLIN}};
+        poll(fds, 3, 500);
+        long long now = clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000;
+        if (guest >= 0 && now - guestSince > 5000) { close(guest); guest = -1; fds[2].revents = 0; }
+        if (fds[0].revents & POLLIN) {
+            int s = accept(server, NULL, NULL);
+            if (s >= 0 && (guest >= 0 || asleep)) close(s);
+            else if (s >= 0) {
+                fcntl(s, F_SETFL, O_NONBLOCK);
+                setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+                guest = s; greeted = 0; guestSince = now;
+            }
+        }
+        if (peer >= 0 && (fds[1].revents || sendError)) {
+            char buffer[64];
+            ssize_t n = recv(peer, buffer, sizeof buffer, 0);
+            int error = n < 0 ? errno : 0;
+            // The last event counts: something received clears an earlier goodbye.
+            BOOL goodbye = n > 0 && memchr(buffer, 'X', n);
+            if (n > 0 && !goodbye) { contact = YES; closed = NO; }
+            else if (goodbye || n == 0 || (error != EAGAIN && error != EINTR) || sendError) {
+                if (sendError) error = sendError;
+                if (isSilence(error)) say("other computer is silent");
+                else { say("other computer signed off"); closed = YES; }
+                livePeer = -1;
+                close(peer);
+                peer = -1;
+            }
+            sendError = 0;
+        }
+        if (guest >= 0 && fds[2].revents) {
+            ssize_t n = recv(guest, hello + greeted, size - greeted, 0);
+            if (n > 0) greeted += n;
+            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR) || memcmp(hello, greeting, greeted)) { close(guest); guest = -1; }
+            else if (greeted == size) {
+                if (peer >= 0) close(peer);
+                livePeer = peer = guest; guest = -1; contact = YES; closed = NO; lastSent = now; sendError = 0;
+                send(peer, greeting, size, 0);
+                say("connected");
+            }
+        }
+        if (peer >= 0 && now - lastSent >= 3000) {
+            if (send(peer, ".", 1, 0) < 0 && errno != EAGAIN && errno != EINTR) sendError = errno;
+            lastSent = now;
+        }
+        if (now - lastTick < 1000) continue;
+        lastTick = now;
+        if (asleep && sleepIsPrevented()) asleep = false; // still running, so this is no real sleep
+        if (contact) failures = 0;
+        if (watchdogCounting(&dog, now) && now - lastCheck > 5000) {
+            lastCheck = now;
+            if (!ownNetworkWorks()) watchdogRestart(&dog, now);
+        }
+        BOOL act = watchdogTick(&dog, now, contact, closed, usbReallyHere(&dog, now));
+        contact = closed = NO;
+        if (!act) continue;
+        if (!ownNetworkWorks()) watchdogUndo(&dog, now);
+        else if (!fetchBack() && ++failures < 5) watchdogUndo(&dog, now);
+    }
 }
 
 static CFMachPortRef tap;
@@ -304,14 +538,15 @@ int main(int argc, const char **argv) {
         if (argc > 2 && !strcmp(argv[argc - 1], "--dry-run")) { dry = YES; argc--; }
         NSString *input = argc > 2 ? @(argv[2]) : @"dp";
         NSNumber *code = @{@"dp": @0x0F, @"hdmi1": @0x11, @"hdmi2": @0x12}[input];
-        if (!code) { fprintf(stderr, "unknown input, use dp, hdmi1 or hdmi2\n"); return 64; }
+        if (!code && ![cmd isEqual:@"watch"]) { fprintf(stderr, "unknown input, use dp, hdmi1 or hdmi2\n"); return 64; }
         usbUpInput = code.unsignedCharValue;
         inputName = input;
         if ([cmd isEqual:@"listen"]) return listenForKeys();
+        if ([cmd isEqual:@"watch"]) return watch(getenv("EVNIA_PORT") ? atoi(getenv("EVNIA_PORT")) : 52848);
         NSNumber *action = @{@"usbup": @(ToUsbUp), @"usbc": @(ToUsbC), @"usb": @(UsbOnly), @"split": @(Split)}[cmd];
         if (action) return run(action.intValue) ? 0 : 1;
         if (![cmd isEqual:@"status"]) {
-            fprintf(stderr, "usage: evnia-kvm status | usbup [input] | usbc | usb [input] | split [input] | listen [input]  [--dry-run]\n");
+            fprintf(stderr, "usage: evnia-kvm status | usbup [input] | usbc | usb [input] | split [input] | listen [input] | watch  [--dry-run]\n");
             return 64;
         }
         IOAVServiceRef av = findEvnia();

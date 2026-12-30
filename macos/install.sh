@@ -39,4 +39,22 @@ PLIST
 
 launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$plist"
+watch="$label-watch"
+watch_plist="$HOME/Library/LaunchAgents/$watch.plist"
+cat > "$watch_plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$watch</string>
+  <key>ProgramArguments</key><array><string>$dir/evnia-kvm-do</string><string>watch</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardOutPath</key><string>$dir/watch.log</string>
+  <key>StandardErrorPath</key><string>$dir/watch.log</string>
+</dict></plist>
+PLIST
+launchctl bootout "gui/$(id -u)/$watch" 2>/dev/null || true
+launchctl bootstrap "gui/$(id -u)" "$watch_plist"
+
 echo "Installed. If this is the first time, add $dir/evnia-kvm under System Settings > Privacy & Security > Accessibility."
