@@ -168,7 +168,7 @@ All manufacturer codes answer as `E2`, so a reply does not show which one it bel
 
 ## Tests
 
-`powershell -File tests\logic.ps1` checks the key sequences, the crash rules and the encrypted connection. It needs no monitor and sends nothing.
+`powershell -File tests\logic.ps1` checks the key sequences, the crash rules, the check of the input hooks and the encrypted connection. It needs no monitor and sends nothing.
 
 ## Related projects
 

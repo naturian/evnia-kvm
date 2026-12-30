@@ -292,6 +292,7 @@ static class Program
     // Must return fast: all DDC work happens on the worker thread. Keys are never stored or logged.
     static IntPtr OnKey(int code, IntPtr msg, IntPtr data)
     {
+        lastHook = Environment.TickCount;
         if (code == 0 && Marshal.ReadIntPtr(data, 16) != Replay.Mark)
         {
             int m = (int)msg, vk = Marshal.ReadInt32(data), scan = Marshal.ReadInt32(data, 4), flags = Marshal.ReadInt32(data, 8);
@@ -323,24 +324,31 @@ static class Program
         return CallNextHookEx(IntPtr.Zero, code, msg, data);
     }
 
-    // Windows removes a hook without notice if it was too slow a few times. Then the pointer moves, but the hook is not called.
-    static IntPtr mouseHandle; static volatile bool mouseSeen; static System.Drawing.Point lastPointer;
-    static void CheckMouseHook()
+    // Windows removes a hook without notice if it was too slow a few times. Then there is input, but the hook is not called.
+    static IntPtr mouseHandle, keyHandle; static volatile int lastHook; static System.Drawing.Point lastPointer;
+    static readonly HookCheck hookCheck = new HookCheck();
+    struct LastInput { public uint Size, Time; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput info);
+    static void CheckHooks()
     {
         var now = Cursor.Position;
-        bool moved = now != lastPointer, seen = mouseSeen;
-        lastPointer = now; mouseSeen = false;
-        if (!moved || seen || Replay.Blocked()) return;
+        bool moved = now != lastPointer;
+        lastPointer = now;
+        var input = new LastInput(); input.Size = 8;
+        if (!GetLastInputInfo(ref input) || !hookCheck.Lost(moved, unchecked((int)input.Time), lastHook, Replay.Blocked())) return;
         IntPtr fresh = SetWindowsHookExW(14, mouseHook, GetModuleHandleW(null), 0);
         if (fresh == IntPtr.Zero) return;
         UnhookWindowsHookEx(mouseHandle);
-        mouseHandle = fresh;
-        Log("Mouse: Windows had stopped reporting the mouse, asked for it again");
+        IntPtr freshKey = SetWindowsHookExW(13, hook, GetModuleHandleW(null), 0);
+        if (freshKey != IntPtr.Zero) { UnhookWindowsHookEx(keyHandle); keyHandle = freshKey; }
+        glide.Leave(null); // releases may have been missed, so nothing may stay pressed on the Mac
+        mouseHandle = fresh; lastHook = Environment.TickCount;
+        Log("Mouse: Windows had stopped reporting mouse or keyboard, asked for them again");
     }
 
     static IntPtr OnMouse(int code, IntPtr msg, IntPtr data)
     {
-        mouseSeen = true;
+        lastHook = Environment.TickCount;
         if (code == 0 && Marshal.ReadIntPtr(data, 24) != Replay.Mark)
         {
             int m = (int)msg, high = Marshal.ReadInt32(data, 8) >> 16;
@@ -413,14 +421,16 @@ static class Program
                     if (mouseHandle == IntPtr.Zero) { Log("Mouse hook failed: " + Marshal.GetLastWin32Error()); glide = null; }
                     else
                     {
+                        lastHook = Environment.TickCount;
                         var check = new System.Windows.Forms.Timer(); check.Interval = 3000;
-                        check.Tick += delegate { CheckMouseHook(); }; check.Start();
+                        check.Tick += delegate { CheckHooks(); }; check.Start();
                         SetWinEventHook(0x0020, 0x0020, IntPtr.Zero, desktopSwitch, 0, 0, 0); // EVENT_SYSTEM_DESKTOPSWITCH
                         Microsoft.Win32.SystemEvents.SessionSwitch += delegate { glide.Reset(); };
                     }
                 }
             }
-            if (SetWindowsHookExW(13, hook, GetModuleHandleW(null), 0) == IntPtr.Zero)
+            keyHandle = SetWindowsHookExW(13, hook, GetModuleHandleW(null), 0);
+            if (keyHandle == IntPtr.Zero)
             { Log("Keyboard hook failed: " + Marshal.GetLastWin32Error()); return 3; }
             int p = Array.IndexOf(args, "--watch");
             if (p >= 0 && p + 1 < args.Length)

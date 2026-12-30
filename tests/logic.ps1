@@ -1,8 +1,9 @@
-# Checks the key sequences, the crash rules and the encrypted connection. Needs no monitor and sends nothing.
+# Checks the key sequences, the crash rules, the check of the input hooks and the encrypted connection. Needs no monitor and sends nothing.
 $ErrorActionPreference = 'Stop'
 $source = Join-Path $PSScriptRoot '..\windows-nvidia'
 Add-Type -Path (Join-Path $source 'HotkeySequence.cs')
 Add-Type -Path (Join-Path $source 'Watchdog.cs')
+Add-Type -Path (Join-Path $source 'HookCheck.cs')
 $script:failed = 0
 function Confirm-Result($name, $actual, $expected) {
     if ($actual -ceq $expected) { "ok    $name" } else { $script:failed++; "FAIL  $name`: got [$actual], expected [$expected]" }
@@ -53,6 +54,19 @@ Test-Crash 'back again, then crash' 400 { param($t) , @((($t -le 60 -or ($t -ge 
 Test-Crash 'network gone for 25 s' 200 { param($t) , @((($t -le 60 -or $t -ge 85) -and (Test-Beat $t)), $false, ($t -lt 20)) } ''
 Test-Crash 'USB is here anyway' 300 { param($t) , @(($t -le 60 -and (Test-Beat $t)), $false, $true) } ''
 Test-Crash 'this computer slept' 200 { param($t) if ($t -gt 60 -and $t -lt 150) { $null } else { , @(($t -le 60 -and (Test-Beat $t)), $false, $false) } } ''
+
+# Lost input hook: one check every 3 s. Each entry: pointer moved, last input, last call of a hook, input hidden.
+function Test-Hook($name, $checks, $expected) {
+    $check = New-Object HookCheck
+    Confirm-Result $name (($checks | ForEach-Object { [int]$check.Lost($_[0], $_[1], $_[2], $_[3]) }) -join '') $expected
+}
+Test-Hook 'mouse in use' @(@($true, 3000, 3000, $false), @($true, 6000, 6000, $false), @($true, 9000, 9000, $false)) '000'
+Test-Hook 'pointer moved by a program' @(@($true, 100, 100, $false), @($true, 100, 100, $false), @($true, 100, 100, $false)) '000'
+Test-Hook 'hook removed' @(@($true, 3000, 100, $false), @($true, 6000, 100, $false), @($true, 9000, 9000, $false)) '010'
+Test-Hook 'input missed only once' @(@($true, 3000, 100, $false), @($true, 6000, 6000, $false), @($true, 9000, 6100, $false)) '000'
+Test-Hook 'one missed input, then a program' @(@($true, 3000, 100, $false), @($false, 3000, 100, $false), @($true, 3000, 100, $false)) '000'
+Test-Hook 'administrator window' @(@($true, 3000, 100, $true), @($true, 6000, 100, $true), @($true, 9000, 100, $false)) '000'
+Test-Hook 'clock wraps around' @(@($true, -2147483000, 2147483000, $false), @($true, -2147480000, 2147483000, $false)) '01'
 
 # The encrypted connection between the two computers, here over the loopback address.
 Add-Type -ReferencedAssemblies System -TypeDefinition ([IO.File]::ReadAllText((Join-Path $source 'SecureLink.cs')) + @'

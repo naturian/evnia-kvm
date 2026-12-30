@@ -102,14 +102,10 @@ public sealed class Glide
         if (!splitScreen) return "the screen is not split";
         if (!ready) return "the Mac is not connected or has no Accessibility permission";
         if (visited) return "the Mac is controlling this computer";
-        if (localButtons != 0)
-        {
-            // A release can get lost, for example when USB is switched away or an administrator window comes to the front.
-            bool held = false;
-            foreach (int key in new[] { 1, 2, 4, 5, 6 }) held |= (GetAsyncKeyState(key) & 0x8000) != 0;
-            if (held) return "a mouse button is pressed";
-            localButtons = 0;
-        }
+        // Ask Windows, as the hook can miss a press or a release, for example when USB is switched away or an administrator
+        // window comes to the front.
+        foreach (int key in new[] { 1, 2, 4, 5, 6 }) if ((GetAsyncKeyState(key) & 0x8000) != 0) return "a mouse button is pressed";
+        localButtons = 0;
         return ElevatedWindow() ? "a window with administrator rights is in front" : null;
     }
 
